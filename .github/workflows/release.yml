@@ -1,0 +1,71 @@
+# Push a tag like v0.0.7 -> creates the GitHub release, attaches the source
+# launcher zips, and builds standalone Keymeleon.exe / Keymeleon.app.
+# "Run workflow" (manual) only builds the apps, as downloadable artifacts.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create release with source zips
+        run: |
+          git archive --format=zip --prefix=Keymeleon/ -o Keymeleon-Windows.zip HEAD keymeleon.py "Start Keymeleon.bat"
+          git archive --format=zip --prefix=Keymeleon/ -o Keymeleon-macOS.zip HEAD keymeleon.py "Start Keymeleon.command"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "Keymeleon $TAG" --notes-file .github/release-notes.md
+          gh release upload "$TAG" Keymeleon-Windows.zip Keymeleon-macOS.zip --clobber
+
+  build:
+    needs: release
+    if: ${{ !failure() && !cancelled() }}   # still runs when release is skipped (manual run)
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            zip: Keymeleon-Windows-app.zip
+          - os: macos-latest            # Apple Silicon only
+            zip: Keymeleon-macOS-app.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyinstaller pyautogui customtkinter
+      - run: python test_keymeleon.py
+
+      - name: Build Keymeleon.exe
+        if: runner.os == 'Windows'
+        run: |
+          pyinstaller --noconfirm --windowed --onefile --name Keymeleon --collect-data customtkinter keymeleon.py
+          Compress-Archive -Path dist/Keymeleon.exe -DestinationPath ${{ matrix.zip }}
+
+      - name: Build Keymeleon.app
+        if: runner.os == 'macOS'
+        run: |
+          pyinstaller --noconfirm --windowed --name Keymeleon --collect-data customtkinter keymeleon.py
+          ditto -c -k --keepParent dist/Keymeleon.app ${{ matrix.zip }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.zip }}
+          path: ${{ matrix.zip }}
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        run: gh release upload "${{ github.ref_name }}" "${{ matrix.zip }}" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}

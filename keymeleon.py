@@ -1,7 +1,11 @@
-"""Keymeleon v006 - human-like auto typer (CustomTkinter modern UI).
+"""Keymeleon v007 - human-like auto typer (CustomTkinter modern UI).
 
 Paste text, press Start (or F6), click the target window during the
 countdown, and the app retypes it with human-like timing + typo correction.
+
+v007: finger-aware keystroke rhythm, more typo kinds, finish-by pacing,
+breaks, word rethinks, continue from cursor, live setting changes while
+paused, and settings remembered in ~/.keymeleon.json.
 
 Requirements:
     pip install pyautogui customtkinter
@@ -20,12 +24,15 @@ Platform notes:
 
 from __future__ import annotations
 
+import json
 import queue
 import random
 import sys
 import threading
 import time
 import tkinter as tk
+from dataclasses import dataclass
+from pathlib import Path
 from tkinter import messagebox
 from typing import Callable
 
@@ -301,10 +308,11 @@ if IS_MAC:
     def permission_problem() -> str | None:  # noqa: F811
         if _ax is None or _ax.AXIsProcessTrusted():
             return None
+        who = ("Keymeleon" if getattr(sys, "frozen", False)
+               else "the app you started Keymeleon from (for example Terminal)")
         return ("macOS is blocking Keymeleon from typing.\n\n"
                 "Open System Settings → Privacy & Security → Accessibility and "
-                "turn on the app you started Keymeleon from (for example "
-                "Terminal), then quit and reopen it.")
+                f"turn on {who}, then quit and reopen it.")
 
     try:
         _carbon = ctypes.cdll.LoadLibrary(
@@ -495,11 +503,126 @@ def type_single_char(char: str) -> None:
         pyautogui.write(char)  # best effort on platforms without a Unicode path
 
 
+# Touch-typing finger for each key (0-3 left hand, 4-7 right hand).
+FINGER: dict[str, int] = {
+    key: finger
+    for finger, keys in enumerate(("qaz", "wsx", "edc", "rfvtgb",
+                                   "yhnujm", "ik,", "ol.", "p;/"))
+    for key in keys
+}
+
+
+def rhythm_factor(prev: str, char: str) -> float:
+    """How much slower/faster this keystroke is than average, given the last one.
+
+    Real typists roll quickly across alternating hands, stall when one finger
+    has to hit two different keys in a row, and hesitate at the start of a word.
+    These average ~1.0 over English text, so wpm_to_delays() still holds
+    (checked in test_keymeleon.py).
+    """
+    if char.isalnum() and not prev.isalnum():
+        return 1.15                         # first letter of a word
+    a, b = FINGER.get(prev.lower()), FINGER.get(char.lower())
+    if a is None or b is None:
+        return 1.0
+    if prev.lower() == char.lower():
+        return 0.9                          # same key twice: quick double tap
+    if (a < 4) != (b < 4):
+        return 0.85                         # alternating hands
+    if a == b:
+        return 1.3                          # same finger, different key
+    return 1.0
+
+
+def neighbor_key(char: str) -> str:
+    """A realistic wrong key next to `char` on QWERTY, matching its case."""
+    wrong = random.choice(KEY_NEIGHBORS[char.lower()])
+    return wrong.upper() if char.isupper() else wrong
+
+
+def pick_typo(text: str, idx: int) -> str | None:
+    """Kind of instantly-fixed typo for text[idx], or None if none fits.
+
+    neighbor: hit the key next door.   swap: type the pair reversed.
+    skip: jump ahead a letter.          double: hit the key twice.
+    """
+    char = text[idx]
+    nxt = text[idx + 1] if idx + 1 < len(text) else ""
+    options: list[str] = []
+    if char.lower() in KEY_NEIGHBORS:
+        options += ["neighbor"] * 3
+    if char.isalpha() and nxt.isalpha():
+        options += ["swap", "skip"]
+    if char.isalpha():
+        options.append("double")
+    return random.choice(options) if options else None
+
+
+def rethink_start(text: str, end: int, words: int) -> int | None:
+    """Index where the last `words` words before `end` begin, same line only.
+
+    text[:end] must end in a space (we just typed it). Returns None when there
+    aren't enough plain words on this line to delete and retype.
+    """
+    line = text[text.rfind("\n", 0, end) + 1:end]
+    if not line.endswith(" ") or "\t" in line:
+        return None
+    body = line.rstrip(" ")
+    parts = body.split(" ")
+    if len(parts) < words or not all(parts[-words:]):
+        return None
+    span = len(" ".join(parts[-words:])) + (len(line) - len(body))
+    return end - span
+
+
+PACE_MIN, PACE_MAX = 0.4, 2.5        # delay multiplier limits for finish-by
+BREAK_EVERY = (180.0, 480.0)         # seconds of typing between breaks
+BREAK_LENGTH = (10.0, 60.0)          # seconds per break
+BREAK_SHARE = 35.0 / (330.0 + 35.0)  # average fraction of time spent on breaks
+RETHINK_P = 0.015                    # chance per word to delete and retype
+
+
+def pace_scale(left_chars: int, left_secs: float, unit_spc: float,
+               breaks: bool = False) -> float:
+    """Delay multiplier that finishes `left_chars` in `left_secs`.
+
+    unit_spc is the measured seconds per char at multiplier 1.0. Time for
+    breaks still to come is set aside first.
+    """
+    if left_chars <= 0 or unit_spc <= 0:
+        return 1.0
+    if breaks:
+        left_secs *= 1.0 - BREAK_SHARE
+    if left_secs <= 0:
+        return PACE_MIN
+    return min(PACE_MAX, max(PACE_MIN, left_secs / left_chars / unit_spc))
+
+
+SETTINGS_PATH = Path.home() / ".keymeleon.json"
+
+
+def load_settings(path: Path = SETTINGS_PATH) -> dict:
+    """Saved settings, or {} if the file is missing or unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(data: dict, path: Path = SETTINGS_PATH) -> None:
+    try:
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError:
+        pass  # read-only home etc.: settings just won't persist
+
+
 def human_delay(char: str, min_speed: float, max_speed: float,
                 think_p: float = 0.01, sent_wait: float = 1.0,
-                para_wait: float = 3.0, punct_wait: float = 1.0) -> float:
+                para_wait: float = 3.0, punct_wait: float = 1.0,
+                prev: str = "") -> float:
     """Punctuation-aware delay: base uniform + human-like multipliers."""
-    base = random.uniform(min_speed, max_speed)
+    base = random.uniform(min_speed, max_speed) * rhythm_factor(prev, char)
     if char in SENTENCE_END:
         base = base * 6.0 + sent_wait * random.uniform(0.7, 1.3)
     elif char == "\n":
@@ -607,10 +730,30 @@ class Tooltip:
             self._tip = None
 
 
+@dataclass
+class RunSettings:
+    """Everything the typing worker needs. Swapped whole on resume, never mutated."""
+    error_rate: float
+    min_speed: float
+    max_speed: float
+    correction_modes: list[str]
+    think_p: float
+    sent_wait: float
+    para_wait: float
+    punct_wait: float
+    finish_secs: float = 0.0    # 0 = no finish-by target
+    breaks: bool = False
+    rethinks: bool = False
+
+
 class TypingController:
     """Thread-safe typing state shared between UI and worker thread."""
 
     def __init__(self) -> None:
+        self.settings: RunSettings | None = None
+        self.start_index = 0      # where this run began (continue-from-cursor)
+        self.note = ""            # countdown / break message that beats the progress line
+        self.pace_note = ""       # finish-by status from the worker
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()
         self.lock = threading.Lock()
@@ -668,8 +811,11 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             )
 
         self._build_ui()
+        self._restore_settings(load_settings())
+        self._set_status("Paste text, press Start, then click the target window.")
         self._register_hotkeys()
         self._update_counts()
+        self._update_hints()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._pump_ui_queue()
         problem = permission_problem()
@@ -748,14 +894,15 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         def header_with_tip(parent, row, col, text, tip, colspan=1):
             frm = ctk.CTkFrame(parent, fg_color="transparent")
             frm.grid(row=row, column=col, columnspan=colspan, sticky="w",
-                     padx=14, pady=(14, 2))
+                     padx=14, pady=(10, 2))
             ctk.CTkLabel(frm, text=text, font=ctk.CTkFont(size=12),
                          text_color="#9a9a9a").pack(side="left")
             Tooltip(info_bubble(frm), tip)
+            return frm
 
         def make_field(parent, row, col, label_text, default, tip):
             header_with_tip(parent, row * 2, col, label_text, tip)
-            entry = ctk.CTkEntry(parent, corner_radius=9, height=36,
+            entry = ctk.CTkEntry(parent, corner_radius=9, height=32,
                                  font=ctk.CTkFont(size=14),
                                  fg_color="#1a1a1a", border_color="#3a3a3a")
             entry.grid(row=row * 2 + 1, column=col, sticky="ew", padx=12, pady=(0, 2))
@@ -780,7 +927,7 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             "F7 cancels mid-countdown.",
         )
         self.countdown_entry = ctk.CTkEntry(
-            card, corner_radius=9, height=36, font=ctk.CTkFont(size=14),
+            card, corner_radius=9, height=32, font=ctk.CTkFont(size=14),
             fg_color="#1a1a1a", border_color="#3a3a3a",
         )
         self.countdown_entry.grid(row=1, column=2, sticky="ew", padx=12, pady=(0, 2))
@@ -790,47 +937,61 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         self.typos_hint_label = ctk.CTkLabel(card, text="", anchor="w",
                                              font=ctk.CTkFont(size=11),
                                              text_color="#8a8a8a")
-        self.typos_hint_label.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 10))
+        self.typos_hint_label.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 2))
         self.speed_hint_label = ctk.CTkLabel(card, text="", anchor="w",
                                              font=ctk.CTkFont(size=11),
                                              text_color="#8a8a8a")
-        self.speed_hint_label.grid(row=2, column=1, sticky="ew", padx=14, pady=(0, 10))
+        self.speed_hint_label.grid(row=2, column=1, sticky="ew", padx=14, pady=(0, 2))
 
-        # Wait-after fields (row 3/4)
-        header_with_tip(
+        # Wait-after fields (row 3/4), folded away by default to save height:
+        # the Style presets already set them.
+        self._wait_widgets: list = []
+        self.waits_button = ctk.CTkButton(
+            card, text="", width=10, height=22, fg_color="transparent",
+            hover_color="#2e2e2e", text_color="#9a9a9a", font=ctk.CTkFont(size=11),
+            command=lambda: self._show_waits(not self._waits_shown), cursor="hand2",
+        )
+        self.waits_button.grid(row=2, column=2, sticky="w", padx=8, pady=(0, 2))
+        self._waits_shown = True
+        self._wait_widgets.append(header_with_tip(
             card, 3, 1, "Wait after Sentence  (sec)",
             "Extra pause after . ! ? on top of the normal keystroke timing. Scaled randomly "
             "each time, so sentences breathe instead of ticking evenly.",
-        )
+        ))
         self.sent_entry = ctk.CTkEntry(
-            card, corner_radius=9, height=36, font=ctk.CTkFont(size=14),
+            card, corner_radius=9, height=32, font=ctk.CTkFont(size=14),
             fg_color="#1a1a1a", border_color="#3a3a3a",
         )
         self.sent_entry.grid(row=4, column=1, sticky="ew", padx=12, pady=(0, 10))
+        self._wait_widgets.append(self.sent_entry)
         self.sent_entry.insert(0, "1")
 
-        header_with_tip(
+        self._wait_widgets.append(header_with_tip(
             card, 3, 2, "Wait after Paragraph  (sec)",
             "Extra pause after a newline, before starting the next paragraph. Structured "
             "lines (lists, indented code) earn a little more.",
-        )
+        ))
         self.para_entry = ctk.CTkEntry(
-            card, corner_radius=9, height=36, font=ctk.CTkFont(size=14),
+            card, corner_radius=9, height=32, font=ctk.CTkFont(size=14),
             fg_color="#1a1a1a", border_color="#3a3a3a",
         )
         self.para_entry.grid(row=4, column=2, sticky="ew", padx=12, pady=(0, 10))
+        self._wait_widgets.append(self.para_entry)
         self.para_entry.insert(0, "3")
 
-        header_with_tip(
+        self._wait_widgets.append(header_with_tip(
             card, 3, 0, "Wait after Punct.  (sec)",
             "Extra pause after commas, semicolons, and colons. Same scale as the sentence wait.",
-        )
+        ))
         self.punct_entry = ctk.CTkEntry(
-            card, corner_radius=9, height=36, font=ctk.CTkFont(size=14),
+            card, corner_radius=9, height=32, font=ctk.CTkFont(size=14),
             fg_color="#1a1a1a", border_color="#3a3a3a",
         )
         self.punct_entry.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 10))
+        self._wait_widgets.append(self.punct_entry)
         self.punct_entry.insert(0, "1")
+
+        self._show_waits(False)
 
         # Fix-typos chips (multi-select)
         header_with_tip(
@@ -876,14 +1037,51 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         self.style_seg = ctk.CTkSegmentedButton(
             card, values=["Careful", "Natural", "Rushed", "Hunt-and-peck"],
             command=self._apply_profile,
-            corner_radius=9, height=36, font=ctk.CTkFont(size=13),
+            corner_radius=9, height=32, font=ctk.CTkFont(size=13),
             fg_color="#1a1a1a", selected_color=ACCENT["main"],
             selected_hover_color=ACCENT["hover"], unselected_color="#1a1a1a",
             unselected_hover_color="#2e2e2e",
         )
         self.style_seg.grid(row=8, column=0, columnspan=3, sticky="ew",
-                            padx=12, pady=(0, 14))
+                            padx=12, pady=(0, 4))
         self.style_seg.set("Natural")
+
+        # Finish-by + human extras (row 9/10)
+        header_with_tip(
+            card, 9, 0, "Finish in  (min)",
+            "Optional. Enter minutes (e.g. 25) and Keymeleon paces itself to finish "
+            "the text in that much typing time, waits, typo fixes and breaks "
+            "included. It overrides Speed. Time you spend paused doesn't count.\n\n"
+            "Leave empty to type at the Speed setting.",
+        )
+        self.finish_entry = ctk.CTkEntry(
+            card, corner_radius=9, height=32, font=ctk.CTkFont(size=14),
+            fg_color="#1a1a1a", border_color="#3a3a3a", placeholder_text="off",
+        )
+        self.finish_entry.grid(row=10, column=0, sticky="ew", padx=12, pady=(0, 14))
+        header_with_tip(
+            card, 9, 1, "Human extras",
+            "• Take breaks: every 3–8 minutes of typing, at the end of a sentence, "
+            "it stops for 10–60 seconds like a person stretching.\n"
+            "• Rethink words: now and then it deletes the last word or two and "
+            "retypes them, so a document's edit history looks like real writing.",
+            colspan=2,
+        )
+        extras = ctk.CTkFrame(card, fg_color="transparent")
+        extras.grid(row=10, column=1, columnspan=2, sticky="w", padx=12, pady=(0, 14))
+        self.breaks_var = ctk.BooleanVar(value=False)
+        self.breaks_switch = ctk.CTkSwitch(
+            extras, text="Take breaks", variable=self.breaks_var,
+            progress_color=ACCENT["main"], font=ctk.CTkFont(size=12),
+        )
+        self.breaks_switch.pack(side="left", padx=(0, 14))
+        self.rethink_var = ctk.BooleanVar(value=False)
+        self.rethink_switch = ctk.CTkSwitch(
+            extras, text="Rethink words", variable=self.rethink_var,
+            progress_color=ACCENT["main"], font=ctk.CTkFont(size=12),
+        )
+        self.rethink_switch.pack(side="left")
+        self.finish_entry.bind("<KeyRelease>", lambda _e: self._update_hints())
 
         self.error_entry.bind("<KeyRelease>", lambda _e: self._update_hints())
         self.wpm_entry.bind("<KeyRelease>", lambda _e: self._update_hints())
@@ -892,13 +1090,6 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         self.wpm_entry.bind("<FocusOut>", lambda _e: self._clamp_hints())
 
         # --- Char / word counter
-        hint_row = ctk.CTkFrame(self, fg_color="transparent")
-        hint_row.pack(fill="x", padx=28, pady=(0, 2))
-        self.counts_label = ctk.CTkLabel(hint_row, text="0 chars  ·  0 words",
-                                         font=ctk.CTkFont(size=12),
-                                         text_color="#8a8a8a")
-        self.counts_label.pack(side="left")
-        self._update_hints()
 
         # --- Text box
         self.text_input = ctk.CTkTextbox(
@@ -926,6 +1117,18 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         self.clear_button = ctk.CTkButton(toolbar, text="Clear", width=90,
                                           command=self._clear_text, **small_btn)
         self.clear_button.pack(side="right")
+        self.from_cursor_button = ctk.CTkButton(
+            toolbar, text="▶  From cursor", width=120,
+            command=self._start_from_cursor, **small_btn)
+        self.from_cursor_button.pack(side="left")
+        self.counts_label = ctk.CTkLabel(toolbar, text="0 chars  ·  0 words",
+                                         font=ctk.CTkFont(size=12),
+                                         text_color="#8a8a8a")
+        self.counts_label.pack(side="left", padx=12)
+        Tooltip(self.from_cursor_button,
+                "Start typing from where the text cursor is, instead of from the top. "
+                "After Stop, the cursor sits right where typing stopped, so this "
+                "carries on seamlessly. Shortcut: Ctrl+Shift+Enter.")
 
         # --- Progress + status
         self.progress = ctk.CTkProgressBar(self, height=8, corner_radius=4,
@@ -998,8 +1201,10 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
 
         # In-window shortcuts
         self.bind("<Control-Return>", lambda _e: self.start_typing())
+        self.bind("<Control-Shift-Return>", lambda _e: self._start_from_cursor())
         if IS_MAC:
             self.bind("<Command-Return>", lambda _e: self.start_typing())
+            self.bind("<Command-Shift-Return>", lambda _e: self._start_from_cursor())
         self.bind("<Escape>", lambda _e: self.stop_typing())
 
         # Layout: bottom controls are packed first, from the bottom up, so on
@@ -1010,6 +1215,15 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         self.progress.pack(side="bottom", fill="x", padx=28, pady=(8, 2))
         toolbar.pack(side="bottom", fill="x", padx=28, pady=(0, 2))
         self.text_input.pack(fill="both", expand=True, padx=24, pady=6)
+
+    def _show_waits(self, show: bool) -> None:
+        if show == self._waits_shown:
+            return
+        self._waits_shown = show
+        for widget in self._wait_widgets:
+            widget.grid() if show else widget.grid_remove()
+        self.waits_button.configure(
+            text="Fine-tune pauses  ▾" if show else "Fine-tune pauses  ▸")
 
     def _sync_focus_guard(self) -> None:
         if self.focus_guard_var.get():
@@ -1044,8 +1258,9 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         self.progress.configure(progress_color=ACCENT["main"])
         self.style_seg.configure(selected_color=ACCENT["main"],
                                  selected_hover_color=ACCENT["hover"])
-        self.topmost_switch.configure(progress_color=ACCENT["main"])
-        self.focus_guard_switch.configure(progress_color=ACCENT["main"])
+        for switch in (self.topmost_switch, self.focus_guard_switch,
+                       self.breaks_switch, self.rethink_switch):
+            switch.configure(progress_color=ACCENT["main"])
         self._refresh_fix_chips()
         self.text_input.tag_config("done", foreground=ACCENT["main"])
         if self._palette_open:
@@ -1092,6 +1307,7 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             return
         n_chars, n_words = self._get_text_stats(text)
         self.counts_label.configure(text=f"{n_chars} chars  ·  {n_words} words")
+        self._update_speed_hint()  # finish-by pace depends on text length
 
     def _paint_progress(self, follow: bool) -> None:
         """Dim typed chars; optionally move the cursor + scroll to it.
@@ -1140,8 +1356,24 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         except (ValueError, AttributeError):
             return
 
+    def _finish_minutes(self) -> float | None:
+        """The Finish-in field as minutes, or None when empty/invalid."""
+        try:
+            minutes = float(self.finish_entry.get())
+        except (ValueError, AttributeError, tk.TclError):
+            return None
+        return minutes if minutes > 0 else None
+
     def _update_speed_hint(self) -> None:
         try:
+            minutes = self._finish_minutes()
+            if minutes:
+                n = len(self.text_input.get("1.0", "end-1c"))
+                wpm = n / 5.0 / minutes
+                warn = "  (faster than humanly plausible!)" if wpm > 200 else ""
+                self.speed_hint_label.configure(
+                    text=f"finish-by pace: ~{wpm:.0f} WPM{warn}")
+                return
             wpm = float(self.wpm_entry.get())
             error_rate = float(self.error_entry.get()) / 100.0
             lo, hi = wpm_to_delays(wpm, error_rate)
@@ -1202,6 +1434,57 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
                          f"{prof['typos']}% typos, "
                          f"{' + '.join(m.lower() for m in prof['modes'])} fixes.")
 
+    # ----------------------------------------------------- saved settings
+    def _setting_entries(self) -> dict:
+        return {"typos": self.error_entry, "wpm": self.wpm_entry,
+                "countdown": self.countdown_entry, "sent": self.sent_entry,
+                "para": self.para_entry, "punct": self.punct_entry,
+                "finish": self.finish_entry}
+
+    def _collect_settings(self) -> dict:
+        data = {key: entry.get() for key, entry in self._setting_entries().items()}
+        data.update(
+            fixes=[label for label, on in self.fix_selected.items() if on],
+            style=self.style_seg.get(), accent=ACCENT["name"],
+            topmost=bool(self.topmost_var.get()),
+            focus_guard=bool(self.focus_guard_var.get()),
+            breaks=bool(self.breaks_var.get()),
+            rethinks=bool(self.rethink_var.get()),
+            show_waits=self._waits_shown,
+        )
+        return data
+
+    def _restore_settings(self, data: dict) -> None:
+        """Apply saved settings, skipping anything missing or malformed."""
+        for key, entry in self._setting_entries().items():
+            value = data.get(key)
+            if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+                entry.delete(0, "end")
+                if str(value):
+                    entry.insert(0, str(value))
+        fixes = data.get("fixes")
+        if isinstance(fixes, list) and any(l in self.fix_selected for l in fixes):
+            for label in self.fix_selected:
+                self.fix_selected[label] = label in fixes
+            self._refresh_fix_chips()
+        if data.get("style") in PROFILES:
+            self.style_seg.set(data["style"])
+            self.think_p = float(PROFILES[data["style"]]["think_p"])
+        if data.get("accent") in {n for n, _m, _h in ACCENT_CHOICES} \
+                and data["accent"] != ACCENT["name"]:
+            self._set_accent(data["accent"])
+        for key, var in (("topmost", self.topmost_var), ("breaks", self.breaks_var),
+                         ("rethinks", self.rethink_var),
+                         ("focus_guard", self.focus_guard_var)):
+            if isinstance(data.get(key), bool):
+                var.set(data[key])
+        if isinstance(data.get("show_waits"), bool):
+            self._show_waits(data["show_waits"])
+        if not HAS_FOCUS_GUARD:
+            self.focus_guard_var.set(False)
+        self._apply_topmost()
+        self._sync_focus_guard()
+
     def _set_status(self, msg: str) -> None:
         # Worker threads call this too, so always go through the UI queue.
         self._ui_call(self.status_label.configure, text=msg)
@@ -1219,13 +1502,12 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             self.toggle_pause()
 
     # ------------------------------------------------------- run control
-    def _parse_inputs(self) -> tuple[str, float, float, float, int, list,
-                                     float, float, float]:
+    def _parse_inputs(self, start_index: int = 0) -> tuple[str, int, RunSettings]:
         text = self.text_input.get("1.0", "end-1c")
         countdown = int(float(self.countdown_entry.get()))
         correction_modes = [mode for label, mode in FIX_LABELS
                             if self.fix_selected[label]]
-        if not text.strip():
+        if not text[start_index:].strip():
             raise ValueError("empty")
         self._clamp_entry(self.error_entry, 0, 20)
         self._clamp_entry(self.wpm_entry, 5, 250)
@@ -1242,25 +1524,51 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         if not (0 <= sent_wait <= 5 and 0 <= para_wait <= 5
                 and 0 <= punct_wait <= 5):
             raise ValueError("Waits must be between 0 and 5s")
+        finish_secs = 0.0
+        if self.finish_entry.get().strip():
+            minutes = float(self.finish_entry.get())
+            if not (0 < minutes <= 600):
+                raise ValueError("Finish in must be between 0 and 600 minutes")
+            finish_secs = minutes * 60.0
+            # Starting estimate only; the pace controller corrects it live.
+            wpm = min(300.0, max(5.0, (len(text) - start_index) / 5.0 / minutes))
         min_speed, max_speed = wpm_to_delays(wpm, error_rate)
-        return (text, error_rate, max(0.0, min_speed), max_speed, countdown,
-                correction_modes, sent_wait, para_wait, punct_wait)
+        return text, countdown, RunSettings(
+            error_rate=error_rate, min_speed=max(0.0, min_speed),
+            max_speed=max_speed, correction_modes=correction_modes,
+            think_p=self.think_p, sent_wait=sent_wait, para_wait=para_wait,
+            punct_wait=punct_wait, finish_secs=finish_secs,
+            breaks=bool(self.breaks_var.get()),
+            rethinks=bool(self.rethink_var.get()),
+        )
 
-    def start_typing(self) -> None:
+    def _parse_or_complain(self, start_index: int = 0):
+        """_parse_inputs, showing a dialog and returning None on bad input."""
+        try:
+            return self._parse_inputs(start_index)
+        except ValueError as exc:
+            if str(exc) == "empty":
+                messagebox.showwarning("Warning", "There's no text left to type!")
+            else:
+                messagebox.showerror("Error", f"Invalid input: {exc}")
+            return None
+
+    def _start_from_cursor(self) -> None:
+        if self.controller.is_typing:
+            return
+        self.start_typing(len(self.text_input.get("1.0", "insert")))
+
+    def start_typing(self, start_index: int = 0) -> None:
         if self.controller.is_typing:
             return
         if pyautogui is None:
             messagebox.showerror("Missing dependency", "pip install pyautogui first.")
             return
-        try:
-            (text, error_rate, min_speed, max_speed, countdown, correction_modes,
-             sent_wait, para_wait, punct_wait) = self._parse_inputs()
-        except ValueError as exc:
-            if str(exc) == "empty":
-                messagebox.showwarning("Warning", "Please enter some text to type!")
-            else:
-                messagebox.showerror("Error", f"Invalid input: {exc}")
+        parsed = self._parse_or_complain(start_index)
+        if parsed is None:
             return
+        text, countdown, settings = parsed
+        save_settings(self._collect_settings())
 
         problem = permission_problem()
         if problem:
@@ -1274,19 +1582,19 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         c.own_token = own_token(self)
         with c.lock:
             c.current_text = text
-            c.current_index = 0
+            c.current_index = c.start_index = start_index
+            c.settings = settings
+            c.note = c.pace_note = ""
             c.run_started_at = time.time()
             c.paused_total = 0.0
             c.pause_began = None
         c.is_typing = True
         self._toggle_ui_state(False)
-        self.progress.set(0)
+        self.progress.set(start_index / len(text))
         self._clear_paint()
 
         c.typing_thread = threading.Thread(
-            target=self._type_text_worker,
-            args=(error_rate, min_speed, max_speed, countdown, correction_modes,
-                  self.think_p, sent_wait, para_wait, punct_wait),
+            target=self._type_text_worker, args=(countdown,),
             name="typing", daemon=True,
         )
         c.typing_thread.start()
@@ -1297,8 +1605,13 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         if not c.is_typing:
             return
         if c.pause_event.is_set():
-            # Resume: pick up any edits made to the text while paused.
+            # Resume: pick up settings changed while paused (stay paused if
+            # they're invalid) and any edits made to the text.
+            parsed = self._parse_or_complain(min(c.start_index, c.current_index))
+            if parsed is None:
+                return
             with c.lock:
+                c.settings = parsed[2]
                 new_text = self.text_input.get("1.0", "end-1c")
                 typed = c.current_text[:c.current_index]
                 c.current_text = new_text
@@ -1334,25 +1647,37 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         c.pause_event.clear()
         with c.lock:
             c.pause_began = None
+            c.note = c.pace_note = ""
             total = len(c.current_text)
             done = min(c.current_index, total)
-            words = len(c.current_text.split())
+            typed_text = c.current_text[c.start_index:done]
         self._toggle_ui_state(True)
         self._clear_paint()
+        # Leave the caret exactly where typing stopped, for "From cursor".
+        try:
+            self.text_input.mark_set("insert", f"1.0+{done}c")
+            self.text_input.see("insert")
+        except tk.TclError:
+            pass
         stats = stats or {}
         if reason == "done":
             self.progress.set(1.0)
             if "wpm" in stats:
+                extras = ""
+                if stats.get("rethinks"):
+                    extras += f"\nWords rethought: {stats['rethinks']}"
+                if stats.get("breaks"):
+                    extras += f"\nBreaks taken: {stats['breaks']}"
                 self._set_status(
-                    f"Done — {done}/{total} chars in {stats['elapsed_str']}, "
+                    f"Done — {len(typed_text)} chars in {stats['elapsed_str']}, "
                     f"{stats['wpm']:.0f} WPM, {stats['typos']} typos fixed."
                 )
                 messagebox.showinfo(
                     "Run complete",
-                    f"Typed {done} chars ({words} words) in "
-                    f"{stats['elapsed_str']} active.\nEffective speed: "
+                    f"Typed {len(typed_text)} chars ({len(typed_text.split())} "
+                    f"words) in {stats['elapsed_str']} active.\nEffective speed: "
                     f"{stats['wpm']:.0f} WPM\nTypos planted & fixed: "
-                    f"{stats['typos']}",
+                    f"{stats['typos']}{extras}",
                 )
             else:
                 self._set_status(f"Done — typed {done}/{total} chars.")
@@ -1513,30 +1838,33 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         return not c.stop_event.is_set()
 
     # ------------------------------------------------------- typing worker
-    def _type_text_worker(self, error_rate: float, min_speed: float,
-                          max_speed: float, countdown: int,
-                          correction_modes: list, think_p: float = 0.01,
-                          sent_wait: float = 1.0, para_wait: float = 3.0,
-                          punct_wait: float = 1.0) -> None:
+    def _type_text_worker(self, countdown: int) -> None:
         """Thread entry point: countdown, run the typing loop, report back."""
         c = self.controller
         for remaining in range(countdown, 0, -1):
             if c.stop_event.is_set():
-                self._ui_call(self._finish, "stopped")
-                return
-            self._set_status(f"Starting in {remaining}… click the target window! "
-                             f"({HOTKEY_STOP} cancels)")
+                break
+            with c.lock:
+                c.note = (f"Starting in {remaining}… click the target window! "
+                          f"({HOTKEY_STOP} cancels)")
             if not self._interruptible_sleep(1.0):
-                self._ui_call(self._finish, "stopped")
-                return
-        self._set_status("Typing…")
+                break
+        with c.lock:
+            c.note = ""
+            # The countdown isn't typing time (matters for finish-by).
+            c.run_started_at = time.time()
+            c.paused_total = 0.0
+            if c.pause_began is not None:
+                c.pause_began = time.time()
+        if c.stop_event.is_set():
+            self._ui_call(self._finish, "stopped")
+            return
 
         failsafe = getattr(pyautogui, "FailSafeException", ())
-        result = {"typos": 0, "dropped_fix": False}
+        result = {"typos": 0, "dropped_fix": False, "rethinks": 0, "breaks": 0,
+                  "unfixed": None}
         try:
-            self._type_loop(result, error_rate, min_speed, max_speed,
-                            correction_modes, think_p, sent_wait, para_wait,
-                            punct_wait)
+            self._type_loop(result)
         except failsafe:
             c.stop_event.set()
             self._ui_call(self._finish, "error", {
@@ -1552,26 +1880,40 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             stats["warning"] = ("A typo couldn't be corrected because already-typed "
                                 "text was edited during a pause. Check the output "
                                 "for one wrong letter.")
+        if result["unfixed"] is not None:
+            stats["warning"] = (f"Stopped before fixing a typo at character "
+                                f"{result['unfixed'] + 1}. Check the output for "
+                                "one wrong letter.")
         if c.stop_event.is_set():
             self._ui_call(self._finish, "stopped", stats)
             return
         with c.lock:
-            done = min(c.current_index, len(c.current_text))
+            done = min(c.current_index, len(c.current_text)) - c.start_index
         active = max(c.active_seconds(), 0.5)
         mins, secs = divmod(int(active), 60)
-        stats.update(typos=result["typos"],
+        stats.update(typos=result["typos"], rethinks=result["rethinks"],
+                     breaks=result["breaks"],
                      wpm=(done / 5.0) / (active / 60.0),
                      elapsed_str=f"{mins}:{secs:02d}")
         self._ui_call(self._finish, "done", stats)
 
-    def _type_loop(self, result: dict, error_rate: float, min_speed: float,
-                   max_speed: float, correction_modes: list, think_p: float,
-                   sent_wait: float, para_wait: float, punct_wait: float) -> None:
+    def _type_loop(self, result: dict) -> None:
         c = self.controller
+        with c.lock:
+            s: RunSettings = c.settings
 
-        def delay_for(ch: str) -> float:
-            return human_delay(ch, min_speed, max_speed,
-                               think_p, sent_wait, para_wait, punct_wait)
+        # Finish-by pace controller: every delay is multiplied by `scale`;
+        # `unit` is the measured seconds per char at scale 1.0.
+        scale = 1.0
+        unit: float | None = None
+        mark_t = c.active_seconds()
+        with c.lock:
+            mark_idx = c.current_index
+        next_break = random.uniform(*BREAK_EVERY)
+
+        def delay_for(ch: str, prev: str) -> float:
+            return scale * human_delay(ch, s.min_speed, s.max_speed, s.think_p,
+                                       s.sent_wait, s.para_wait, s.punct_wait, prev)
 
         # The window focused when the countdown ends is the typing target.
         target = foreground_token() if HAS_FOCUS_GUARD else 0
@@ -1584,7 +1926,6 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
                           "Paused — you're still focused on Keymeleon. Click the "
                           "target window, then press F6.")
 
-        delayed = any(m != CORRECTION_IMMEDIATE for m in correction_modes)
         pending_pos = None    # index of a typo waiting for a delayed fix
         pending_mode = None
         with c.lock:
@@ -1613,44 +1954,53 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             if c.stop_event.is_set():
                 break
 
-            # Text may have been edited while paused; re-read it.
+            # Text and settings may have changed while paused; re-read them.
             with c.lock:
                 idx = c.current_index
                 text = c.current_text
+                if c.settings is not s:
+                    s = c.settings
+                    scale, unit = 1.0, None
+                    mark_t, mark_idx = c.active_seconds(), idx
             if idx >= len(text):
                 break
             char = text[idx]
+            prev = text[idx - 1] if idx else ""
+            lo, hi = s.min_speed * scale, s.max_speed * scale
 
-            if error_rate > 0 and random.random() < error_rate and pending_pos is None:
-                can_substitute = char.lower() in KEY_NEIGHBORS
-                effective = (correction_modes[0] if len(correction_modes) == 1
-                             else random.choice(correction_modes))
+            if s.error_rate > 0 and pending_pos is None and random.random() < s.error_rate:
+                effective = random.choice(s.correction_modes)
 
                 if effective == CORRECTION_IMMEDIATE:
-                    can_transpose = (idx + 1 < len(text) and char.isalpha()
-                                     and text[idx + 1].isalpha())
-                    if random.random() < 0.3 and can_transpose:
+                    kind = pick_typo(text, idx)
+                    if kind == "swap":
                         if not self._do_transposition_error(
-                                char, text[idx + 1], min_speed, max_speed, think_p):
+                                char, text[idx + 1], lo, hi, s.think_p):
                             break
                         result["typos"] += 1
                         with c.lock:
                             c.current_index += 2
                         continue
-                    if can_substitute:
-                        if not self._do_substitution_error(
-                                char, min_speed, max_speed, think_p):
+                    if kind == "double":
+                        type_single_char(char)
+                        if not (self._interruptible_sleep(delay_for(char, prev))
+                                and self._type_and_erase(char, lo, hi)):
+                            break
+                        result["typos"] += 1
+                        with c.lock:
+                            c.current_index += 1
+                        continue
+                    if kind in ("neighbor", "skip"):
+                        wrong = neighbor_key(char) if kind == "neighbor" else text[idx + 1]
+                        if not self._type_and_erase(wrong, lo, hi):
                             break
                         result["typos"] += 1
                     # fall through: type the correct char normally
 
-                elif can_substitute:
+                elif char.lower() in KEY_NEIGHBORS:
                     # Delayed fix: hit the wrong key, keep going, repair later.
-                    wrong = random.choice(KEY_NEIGHBORS[char.lower()])
-                    if char.isupper():
-                        wrong = wrong.upper()
-                    type_single_char(wrong)
-                    if not self._interruptible_sleep(delay_for(char)):
+                    type_single_char(neighbor_key(char))
+                    if not self._interruptible_sleep(delay_for(char, prev)):
                         break
                     result["typos"] += 1
                     with c.lock:
@@ -1663,10 +2013,10 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
 
             # Normal keystroke
             type_single_char(char)
-            if not self._interruptible_sleep(delay_for(char)):
+            if not self._interruptible_sleep(delay_for(char, prev)):
                 break
             if char == "\n":
-                extra = structure_pause(text, idx)
+                extra = structure_pause(text, idx) * scale
                 if extra > 0 and not self._interruptible_sleep(extra):
                     break
 
@@ -1682,31 +2032,118 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
                 pending_mode = None
                 result["dropped_fix"] = True
 
-            deadline = pending_mode or correction_modes[0]
-            if (pending_pos is not None and delayed
-                    and self._correction_boundary_reached(deadline, char)):
-                if not self._fix_pending_error(pending_pos, cur_idx,
-                                               min_speed, max_speed, think_p):
+            if (pending_pos is not None
+                    and self._correction_boundary_reached(pending_mode, char)):
+                if not self._fix_pending_error(pending_pos, cur_idx, lo, hi, s.think_p):
                     break
                 pending_pos = None
                 pending_mode = None
+
+            if char == " " and s.rethinks and pending_pos is None \
+                    and random.random() < RETHINK_P:
+                start = rethink_start(text, cur_idx, 1 if random.random() < 0.6 else 2)
+                if start is not None and cur_idx - start <= 40:
+                    if not self._rethink(text, start, cur_idx, delay_for):
+                        break
+                    result["rethinks"] += 1
+
+            if s.finish_secs and char in (" ", "\n"):
+                now = c.active_seconds()
+                n = cur_idx - mark_idx
+                if n >= 12 and now > mark_t:
+                    sample = (now - mark_t) / n / scale
+                    unit = sample if unit is None else unit * 0.7 + sample * 0.3
+                    mark_t, mark_idx = now, cur_idx
+                    scale = pace_scale(len(text) - cur_idx, s.finish_secs - now,
+                                       unit, s.breaks)
+                    pace = ("behind pace — typing as fast as allowed"
+                            if scale <= PACE_MIN else
+                            "well ahead — slowed right down"
+                            if scale >= PACE_MAX else "on pace")
+                    with c.lock:
+                        c.pace_note = pace
+
+            if (s.breaks and (char in SENTENCE_END or char == "\n")
+                    and c.active_seconds() >= next_break):
+                length = random.uniform(*BREAK_LENGTH)
+                if s.finish_secs:
+                    # Don't let a break wreck the deadline.
+                    left = s.finish_secs - c.active_seconds()
+                    length = min(length, max(0.0, left * 0.05))
+                if length >= 3:
+                    if not self._take_break(length):
+                        break
+                    result["breaks"] += 1
+                next_break = c.active_seconds() + random.uniform(*BREAK_EVERY)
+                # Breaks aren't typing speed: keep them out of the pace sample.
+                mark_t, mark_idx = c.active_seconds(), cur_idx
 
         # Fix any typo still outstanding at the end of the text.
         if pending_pos is not None and not c.stop_event.is_set():
             with c.lock:
                 cur_idx = c.current_index
-            self._fix_pending_error(pending_pos, cur_idx, min_speed, max_speed, think_p)
+            if self._fix_pending_error(pending_pos, cur_idx, s.min_speed * scale,
+                                       s.max_speed * scale, s.think_p):
+                pending_pos = None
+        result["unfixed"] = pending_pos
 
-    def _do_substitution_error(self, original: str, min_speed: float,
-                               max_speed: float, think_p: float = 0.01) -> bool:
-        """Hit a neighbouring key, notice, backspace. False if stopped."""
+    def _take_break(self, seconds: float) -> bool:
+        """Sit idle for a while, counting down in the status line. False if stopped."""
         c = self.controller
-        neighbors = KEY_NEIGHBORS.get(original.lower(), [])
-        if not neighbors or c.stop_event.is_set():
-            return not c.stop_event.is_set()
-        wrong = random.choice(neighbors)
-        if original.isupper():
-            wrong = wrong.upper()
+        end = time.time() + seconds
+        try:
+            while (left := end - time.time()) > 0:
+                with c.lock:
+                    c.note = (f"Taking a break like a human… {int(left) // 60}:"
+                              f"{int(left) % 60:02d} left  ({HOTKEY_STOP} stops)")
+                if not self._interruptible_sleep(min(1.0, left)):
+                    return False
+            return True
+        finally:
+            with c.lock:
+                c.note = ""
+
+    def _rethink(self, text: str, start: int, end: int,
+                 delay_for: Callable[[str, str], float]) -> bool:
+        """Hesitate, delete text[start:end], hesitate, retype it. False if stopped.
+
+        If stopped halfway, current_index is moved to match what's actually
+        on screen, so "From cursor" carries on without gaps.
+        """
+        c = self.controller
+        assert pyautogui is not None
+        pos = end
+
+        def stopped() -> bool:
+            with c.lock:
+                c.current_index = pos
+            return False
+
+        if not self._interruptible_sleep(random.uniform(0.4, 1.2)):
+            return False
+        for _ in range(end - start):
+            if c.stop_event.is_set():
+                return stopped()
+            pyautogui.press("backspace")
+            pos -= 1
+            if not self._interruptible_sleep(random.uniform(0.04, 0.09)):
+                return stopped()
+        if not self._interruptible_sleep(random.uniform(0.3, 0.9)):
+            return stopped()
+        for i in range(start, end):
+            if c.stop_event.is_set():
+                return stopped()
+            type_single_char(text[i])
+            pos += 1
+            if not self._interruptible_sleep(delay_for(text[i], text[i - 1] if i else "")):
+                return stopped()
+        return True
+
+    def _type_and_erase(self, wrong: str, min_speed: float, max_speed: float) -> bool:
+        """Type a wrong character, notice, backspace it. False if stopped."""
+        c = self.controller
+        if c.stop_event.is_set():
+            return False
         type_single_char(wrong)
         # Sometimes the mistake takes a moment to notice.
         pause = (random.uniform(0.25, 0.7) if random.random() < 0.3
@@ -1759,6 +2196,11 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         self.style_seg.configure(state=io_state)
         self.paste_button.configure(state=io_state)
         self.clear_button.configure(state=io_state)
+        self.finish_entry.configure(state=io_state)
+        self.breaks_switch.configure(state=io_state)
+        self.rethink_switch.configure(state=io_state)
+        self.from_cursor_button.configure(
+            state="normal" if enabled and not paused else "disabled")
         if paused:
             self.start_button.configure(state="disabled")
             self.pause_button.configure(state="normal")
@@ -1780,23 +2222,31 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             idx = c.current_index
             total = len(c.current_text)
             paused = c.pause_event.is_set()
+            typed = idx - c.start_index
+            note, pace = c.note, c.pace_note
+            finish = c.settings.finish_secs if c.settings else 0.0
         if total > 0:
             self.progress.set(idx / total)
         self._paint_progress(follow=not paused)
-        if not c.pause_event.is_set() and not c.stop_event.is_set():
-            if idx < total:
+        if not paused and not c.stop_event.is_set():
+            if note:
+                self.status_label.configure(text=note)
+            elif idx < total:
                 active = c.active_seconds()
                 extra = ""
-                if active >= 3 and idx > 0:
-                    rate = (idx / 5.0) / (active / 60.0)
-                    if rate > 0:
-                        eta_s = int((total - idx) / 5.0 / rate * 60.0)
-                        extra = f" · {rate:.0f} WPM · ~{eta_s // 60}:{eta_s % 60:02d} left"
+                if active >= 3 and typed > 0:
+                    rate = (typed / 5.0) / (active / 60.0)
+                    eta_s = (int(max(0.0, finish - active)) if finish
+                             else int((total - idx) / 5.0 / rate * 60.0))
+                    extra = f" · {rate:.0f} WPM · ~{eta_s // 60}:{eta_s % 60:02d} left"
+                    if pace:
+                        extra += f" · {pace}"
                 self.status_label.configure(
                     text=f"Typing… {idx}/{total} ({idx / total:.0%}){extra}")
         self._poll_after_id = self.after(100, self._poll_progress)
 
     def _on_close(self) -> None:
+        save_settings(self._collect_settings())
         c = self.controller
         c.stop_event.set()
         c.pause_event.clear()
