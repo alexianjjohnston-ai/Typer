@@ -1,5 +1,5 @@
 # Push a tag like v0.0.7 -> creates the GitHub release, attaches the source
-# launcher zips, and builds standalone Keymeleon.exe / Keymeleon.app.
+# launcher zips, and builds standalone Typer.exe / Typer.app.
 # "Run workflow" (manual) only builds the apps, as downloadable artifacts.
 name: Release
 
@@ -22,11 +22,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Create release with source zips
         run: |
-          git archive --format=zip --prefix=Keymeleon/ -o Keymeleon-Windows.zip HEAD keymeleon.py "Start Keymeleon.bat"
-          git archive --format=zip --prefix=Keymeleon/ -o Keymeleon-macOS.zip HEAD keymeleon.py "Start Keymeleon.command"
+          git archive --format=zip --prefix=Typer/ -o Typer-Windows.zip HEAD typer.py "Start Typer.bat"
+          git archive --format=zip --prefix=Typer/ -o Typer-macOS.zip HEAD typer.py "Start Typer.command"
           gh release view "$TAG" >/dev/null 2>&1 || \
-            gh release create "$TAG" --title "Keymeleon $TAG" --notes-file .github/release-notes.md
-          gh release upload "$TAG" Keymeleon-Windows.zip Keymeleon-macOS.zip --clobber
+            gh release create "$TAG" --title "Typer $TAG" --notes-file .github/release-notes.md
+          gh release upload "$TAG" Typer-Windows.zip Typer-macOS.zip --clobber
 
   build:
     needs: release
@@ -35,9 +35,9 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            zip: Keymeleon-Windows-app.zip
+            zip: Typer-Windows-app.zip
           - os: macos-latest            # Apple Silicon only
-            zip: Keymeleon-macOS-app.zip
+            zip: Typer-macOS-app.zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -45,19 +45,19 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pyinstaller pyautogui customtkinter
-      - run: python test_keymeleon.py
+      - run: python test_typer.py
 
-      - name: Build Keymeleon.exe
+      - name: Build Typer.exe
         if: runner.os == 'Windows'
         run: |
-          pyinstaller --noconfirm --windowed --onefile --name Keymeleon --collect-data customtkinter keymeleon.py
-          Compress-Archive -Path dist/Keymeleon.exe -DestinationPath ${{ matrix.zip }}
+          pyinstaller --noconfirm --windowed --onefile --name Typer --collect-data customtkinter typer.py
+          Compress-Archive -Path dist/Typer.exe -DestinationPath ${{ matrix.zip }}
 
-      - name: Build Keymeleon.app
+      - name: Build Typer.app
         if: runner.os == 'macOS'
         run: |
-          pyinstaller --noconfirm --windowed --name Keymeleon --collect-data customtkinter keymeleon.py
-          ditto -c -k --keepParent dist/Keymeleon.app ${{ matrix.zip }}
+          pyinstaller --noconfirm --windowed --name Typer --collect-data customtkinter typer.py
+          ditto -c -k --keepParent dist/Typer.app ${{ matrix.zip }}
 
       - uses: actions/upload-artifact@v4
         with:

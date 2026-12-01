@@ -1,11 +1,11 @@
-"""Keymeleon v008 - human-like auto typer (CustomTkinter modern UI).
+"""Typer v008 - human-like auto typer (CustomTkinter modern UI).
 
 Paste text, press Start (or F6), click the target window during the
 countdown, and the app retypes it with human-like timing + typo correction.
 
 v007: finger-aware keystroke rhythm, more typo kinds, finish-by pacing,
 breaks, word rethinks, continue from cursor, live setting changes while
-paused, and settings remembered in ~/.keymeleon.json.
+paused, and settings remembered in ~/.typer.json.
 
 v008: redesigned tabbed UI (Figma: Keymeleon UI v008) with live stats and
 effects, plus AI touch-up: rule-based spelling/grammar slips and optional
@@ -15,7 +15,7 @@ Requirements:
     pip install pyautogui customtkinter
 
 Run:
-    python keymeleon.py
+    python typer.py
 
 Platform notes:
     Windows and macOS are both fully supported: global F6/F7 hotkeys,
@@ -64,7 +64,7 @@ if pyautogui is not None:
 # Everything OS-specific lives here. The rest of the app only uses:
 #   HAS_FOCUS_GUARD / HAS_UNICODE_INPUT / HAS_GLOBAL_HOTKEYS
 #   foreground_token()   who has keyboard focus right now (0 = unknown)
-#   own_token(widget)    the same kind of value for Keymeleon itself
+#   own_token(widget)    the same kind of value for Typer itself
 #   send_unicode(ch)     type any character, or None if unsupported
 #   WORD_LEFT_KEYS       hotkey that jumps one word left
 #   LINE_END_KEYS        hotkey that jumps to the end of the line
@@ -210,7 +210,7 @@ if IS_WINDOWS:
         class _WinHotkeys(_NoHotkeys):
             """RegisterHotKey: the OS only ever reports our own keys.
 
-            While Keymeleon is open, F6/F7 belong to it (other apps won't
+            While Typer is open, F6/F7 belong to it (other apps won't
             receive them).
             """
 
@@ -312,9 +312,9 @@ if IS_MAC:
     def permission_problem() -> str | None:  # noqa: F811
         if _ax is None or _ax.AXIsProcessTrusted():
             return None
-        who = ("Keymeleon" if getattr(sys, "frozen", False)
-               else "the app you started Keymeleon from (for example Terminal)")
-        return ("macOS is blocking Keymeleon from typing.\n\n"
+        who = ("Typer" if getattr(sys, "frozen", False)
+               else "the app you started Typer from (for example Terminal)")
+        return ("macOS is blocking Typer from typing.\n\n"
                 "Open System Settings → Privacy & Security → Accessibility and "
                 f"turn on {who}, then quit and reopen it.")
 
@@ -475,7 +475,7 @@ ACCENT_CHOICES: list[tuple[str, str, str]] = [
 
 ACCENT: dict[str, str] = {"name": "Green", "main": "#2ea043", "hover": "#3fb950"}
 
-# Design tokens (Figma file "Keymeleon UI v008", collection "Keymeleon").
+# Design tokens (Figma file "Keymeleon UI v008", collection "Keymeleon"; the app was renamed Typer).
 C: dict[str, str] = {
     "bg": "#111214", "surface": "#1A1B1E", "surface2": "#232428", "field": "#141518",
     "border": "#2C2E33", "text": "#ECEDEE", "muted": "#9A9CA3", "faint": "#6B6E76",
@@ -537,7 +537,7 @@ def rhythm_factor(prev: str, char: str) -> float:
     Real typists roll quickly across alternating hands, stall when one finger
     has to hit two different keys in a row, and hesitate at the start of a word.
     These average ~1.0 over English text, so wpm_to_delays() still holds
-    (checked in test_keymeleon.py).
+    (checked in test_typer.py).
     """
     if char.isalnum() and not prev.isalnum():
         return 1.15                         # first letter of a word
@@ -617,7 +617,8 @@ def pace_scale(left_chars: int, left_secs: float, unit_spc: float,
     return min(PACE_MAX, max(PACE_MIN, left_secs / left_chars / unit_spc))
 
 
-SETTINGS_PATH = Path.home() / ".keymeleon.json"
+SETTINGS_PATH = Path.home() / ".typer.json"
+LEGACY_SETTINGS_PATH = Path.home() / ".keymeleon.json"   # before the rename
 
 
 def load_settings(path: Path = SETTINGS_PATH) -> dict:
@@ -1019,10 +1020,10 @@ if ctk is not None:
     ctk.set_default_color_theme("blue")
 
 
-class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
+class TyperApp(ctk.CTk if ctk is not None else tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("Keymeleon")
+        self.title("Typer")
         height = max(700, min(990, self.winfo_screenheight() - 80))
         self.geometry(f"690x{height}")
         self.minsize(560, 700)
@@ -1049,7 +1050,7 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             )
 
         self._build_ui()
-        self._restore_settings(load_settings())
+        self._restore_settings(load_settings() or load_settings(LEGACY_SETTINGS_PATH))
         self._set_status("Paste text, press Start, then click the target window.")
         self._register_hotkeys()
         self._update_counts()
@@ -1079,7 +1080,7 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
-        """Layout from the Keymeleon Figma file: tabs on top, editor, status, actions."""
+        """Layout from the Typer Figma file: tabs on top, editor, status, actions."""
         def font(size: int, weight: str = "normal"):
             return ctk.CTkFont(size=size, weight=weight)
 
@@ -1093,7 +1094,7 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         self.logo.pack(side="left")
         titles = ctk.CTkFrame(header, fg_color="transparent")
         titles.pack(side="left", padx=12)
-        ctk.CTkLabel(titles, text="Keymeleon", font=font(22, "bold"),
+        ctk.CTkLabel(titles, text="Typer", font=font(22, "bold"),
                      text_color=C["text"], height=26).pack(anchor="w")
         ctk.CTkLabel(titles, text="Human-like auto typer", font=font(12),
                      text_color=C["faint"], height=16).pack(anchor="w")
@@ -1232,7 +1233,7 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         row = grid_row(tab, 4)
         self.finish_entry, self.finish_hint_label = field(
             row, 0, "Finish in (min)",
-            "Optional. Enter minutes (e.g. 25) and Keymeleon paces itself to finish the "
+            "Optional. Enter minutes (e.g. 25) and Typer paces itself to finish the "
             "text in that much typing time, waits, typo fixes and breaks included. It "
             "overrides Speed. Time you spend paused doesn't count.\n\nLeave empty to "
             "type at the Speed setting.")
@@ -1445,7 +1446,7 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             if half:
                 cv.create_line(x, r - half, x, r + half,
                                fill=mix(ACCENT["main"], "#388bfd", x / 33))
-        cv.create_text(r, r, text="K", fill="white", font=(UI_FONT, 15, "bold"))
+        cv.create_text(r, r, text="T", fill="white", font=(UI_FONT, 15, "bold"))
 
     def _paint_accent_minis(self) -> None:
         for name, dot in self.accent_minis.items():
@@ -2339,12 +2340,12 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         # The window focused when the countdown ends is the typing target.
         target = foreground_token() if HAS_FOCUS_GUARD else 0
         if target and target == c.own_token:
-            # User never left Keymeleon: don't type into ourselves.
+            # User never left Typer: don't type into ourselves.
             with c.lock:
                 c.pause_event.set()
                 c.pause_began = time.time()
             self._ui_call(self._auto_pause_ui,
-                          "Paused — you're still focused on Keymeleon. Click the "
+                          "Paused — you're still focused on Typer. Click the "
                           "target window, then press F6.")
 
         pending_pos = None    # index of a typo waiting for a delayed fix
@@ -2686,7 +2687,7 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
 def main() -> None:
     if ctk is None:
         raise SystemExit("pip install customtkinter")
-    app = KeymeleonApp()
+    app = TyperApp()
     app.mainloop()
 
 

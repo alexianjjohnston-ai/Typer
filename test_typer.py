@@ -1,11 +1,11 @@
-"""Self-check for Keymeleon's pure logic. Run: python test_keymeleon.py"""
+"""Self-check for Typer's pure logic. Run: python test_typer.py"""
 
 import random
 import statistics
 import tempfile
 from pathlib import Path
 
-import keymeleon as k
+import typer as k
 
 ENGLISH = (
     "It was a bright cold day in April, and the clocks were striking thirteen. "

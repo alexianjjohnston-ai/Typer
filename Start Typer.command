@@ -1,7 +1,7 @@
 #!/bin/bash
-# Double-click launcher for Keymeleon on macOS.
+# Double-click launcher for Typer on macOS.
 # Finds a modern Python (3.10+), installs the libraries the first time,
-# then starts keymeleon.py from this same folder.
+# then starts typer.py from this same folder.
 
 cd "$(dirname "$0")" || exit 1
 
@@ -29,10 +29,10 @@ for candidate in \
 done
 
 if [ -z "$PY" ]; then
-    echo "Keymeleon needs Python 3.10 or newer, and only Apple's old Python was found."
+    echo "Typer needs Python 3.10 or newer, and only Apple's old Python was found."
     echo
     echo "Opening python.org: download the macOS installer, run it,"
-    echo "then double-click 'Start Keymeleon' again."
+    echo "then double-click 'Start Typer' again."
     open "https://www.python.org/downloads/macos/"
     pause_and_exit 1
 fi
@@ -43,16 +43,16 @@ if ! "$PY" -c 'import tkinter' 2>/dev/null; then
     ver="$("$PY" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')"
     echo "This Python has no Tkinter (window toolkit)."
     echo "If it's Homebrew Python, run:  brew install python-tk@$ver"
-    echo "then start Keymeleon again."
+    echo "then start Typer again."
     pause_and_exit 1
 fi
 
-# Keep Keymeleon's libraries in a private environment inside this folder
+# Keep Typer's libraries in a private environment inside this folder
 # (.venv). Homebrew's Python refuses system-wide pip installs, and this way
 # nothing else on the Mac is touched.
 VENV="$PWD/.venv"
 if [ ! -x "$VENV/bin/python" ]; then
-    echo "First run: creating Keymeleon's private Python environment..."
+    echo "First run: creating Typer's private Python environment..."
     if ! "$PY" -m venv "$VENV"; then
         echo "Couldn't create the environment. Copy the messages above and send them over."
         pause_and_exit 1
@@ -69,11 +69,11 @@ if ! "$VPY" -c 'import pyautogui, customtkinter' 2>/dev/null; then
     fi
 fi
 
-echo "Starting Keymeleon... (closing this window quits the app)"
-"$VPY" keymeleon.py
+echo "Starting Typer... (closing this window quits the app)"
+"$VPY" typer.py
 status=$?
 if [ $status -ne 0 ]; then
     echo
-    echo "Keymeleon exited with an error (code $status). Copy the messages above and send them over."
+    echo "Typer exited with an error (code $status). Copy the messages above and send them over."
     pause_and_exit $status
 fi

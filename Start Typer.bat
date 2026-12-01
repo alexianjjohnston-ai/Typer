@@ -1,7 +1,7 @@
 @echo off
-rem Double-click launcher for Keymeleon on Windows.
+rem Double-click launcher for Typer on Windows.
 rem Finds Python 3.10+, installs the libraries the first time,
-rem then starts keymeleon.py from this same folder.
+rem then starts typer.py from this same folder.
 setlocal
 cd /d "%~dp0"
 
@@ -14,10 +14,10 @@ if not defined PY (
 )
 
 if not defined PY (
-    echo Keymeleon needs Python 3.10 or newer, and none was found.
+    echo Typer needs Python 3.10 or newer, and none was found.
     echo.
     echo Opening python.org: download the Windows installer, run it
-    echo ^(tick "Add python.exe to PATH"^), then double-click "Start Keymeleon" again.
+    echo ^(tick "Add python.exe to PATH"^), then double-click "Start Typer" again.
     start "" "https://www.python.org/downloads/windows/"
     goto fail
 )
@@ -31,10 +31,10 @@ if errorlevel 1 (
     goto fail
 )
 
-rem Keep Keymeleon's libraries in a private environment inside this folder.
+rem Keep Typer's libraries in a private environment inside this folder.
 set "VPY=%CD%\.venv\Scripts\python.exe"
 if not exist "%VPY%" (
-    echo First run: creating Keymeleon's private Python environment...
+    echo First run: creating Typer's private Python environment...
     %PY% -m venv .venv
     if errorlevel 1 (
         echo Couldn't create the environment. Copy the messages above and send them over.
@@ -53,11 +53,11 @@ if errorlevel 1 (
     )
 )
 
-echo Starting Keymeleon... ^(closing this window quits the app^)
-"%VPY%" keymeleon.py
+echo Starting Typer... ^(closing this window quits the app^)
+"%VPY%" typer.py
 if errorlevel 1 (
     echo.
-    echo Keymeleon exited with an error. Copy the messages above and send them over.
+    echo Typer exited with an error. Copy the messages above and send them over.
     goto fail
 )
 exit /b 0
