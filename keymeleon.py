@@ -1,4 +1,4 @@
-"""Keymeleon v007 - human-like auto typer (CustomTkinter modern UI).
+"""Keymeleon v008 - human-like auto typer (CustomTkinter modern UI).
 
 Paste text, press Start (or F6), click the target window during the
 countdown, and the app retypes it with human-like timing + typo correction.
@@ -6,6 +6,10 @@ countdown, and the app retypes it with human-like timing + typo correction.
 v007: finger-aware keystroke rhythm, more typo kinds, finish-by pacing,
 breaks, word rethinks, continue from cursor, live setting changes while
 paused, and settings remembered in ~/.keymeleon.json.
+
+v008: redesigned tabbed UI (Figma: Keymeleon UI v008) with live stats and
+effects, plus AI touch-up: rule-based spelling/grammar slips and optional
+local-AI rewording through Ollama (nothing leaves the computer).
 
 Requirements:
     pip install pyautogui customtkinter
@@ -471,6 +475,21 @@ ACCENT_CHOICES: list[tuple[str, str, str]] = [
 
 ACCENT: dict[str, str] = {"name": "Green", "main": "#2ea043", "hover": "#3fb950"}
 
+# Design tokens (Figma file "Keymeleon UI v008", collection "Keymeleon").
+C: dict[str, str] = {
+    "bg": "#111214", "surface": "#1A1B1E", "surface2": "#232428", "field": "#141518",
+    "border": "#2C2E33", "text": "#ECEDEE", "muted": "#9A9CA3", "faint": "#6B6E76",
+    "danger": "#F48771", "danger_soft": "#3A2222",
+}
+TABS = ["Typing", "Humanize", "AI touch-up"]
+
+
+def mix(a: str, b: str, t: float) -> str:
+    """Blend hex colour a toward b by t (0 = a, 1 = b)."""
+    pa = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+    pb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(pa, pb))
+
 PROFILES: dict[str, dict] = {
     "Careful": {"wpm": "80", "typos": "1",
                 "modes": ["Instant"], "think_p": 0.005,
@@ -670,6 +689,224 @@ def wpm_to_delays(wpm: float, error_rate: float) -> tuple[float, float]:
     return (avg * 0.6, avg * 1.4)
 
 
+# =====================================================================
+# Touch-up: change the text itself before typing it.
+# Spelling/grammar slips are rule-based (instant, no AI needed). Rewording
+# uses an optional small local model through Ollama (stdlib HTTP only).
+# Unlike keystroke typos, these changes are NOT corrected while typing.
+# =====================================================================
+
+# correct -> common real-world misspelling
+MISSPELLINGS: dict[str, str] = {
+    "receive": "recieve", "definitely": "definately", "separate": "seperate",
+    "because": "becuase", "believe": "beleive", "occurred": "occured",
+    "until": "untill", "which": "wich", "really": "realy", "beginning": "begining",
+    "tomorrow": "tommorow", "necessary": "neccessary", "government": "goverment",
+    "environment": "enviroment", "argument": "arguement", "embarrass": "embarass",
+    "accommodate": "accomodate", "achieve": "acheive", "address": "adress",
+    "apparently": "apparantly", "calendar": "calender", "existence": "existance",
+    "friend": "freind", "interesting": "intresting", "probably": "probaly",
+    "different": "diffrent", "especially": "especialy", "knowledge": "knowlege",
+    "library": "libary", "restaurant": "restaraunt", "weird": "wierd",
+    "truly": "truely", "writing": "writting", "piece": "peice", "the": "teh",
+    "with": "wiht", "about": "abuot", "people": "poeple", "should": "shoud",
+    "would": "woudl", "government's": "goverment's", "surprise": "suprise",
+    "basically": "basicly", "finally": "finaly", "usually": "usualy",
+    "immediately": "immediatly", "successful": "succesful", "occasion": "ocassion",
+}
+
+# (pattern, replacement): mistakes people actually make. \b-bounded, case kept.
+GRAMMAR_SLIPS: list[tuple[str, str]] = [
+    (r"it's", "its"), (r"its", "it's"), (r"you're", "your"), (r"they're", "their"),
+    (r"there", "their"), (r"than", "then"), (r"could have", "could of"),
+    (r"should have", "should of"), (r"would have", "would of"), (r"affect", "effect"),
+    (r"fewer", "less"), (r"whom", "who"), (r"a lot", "alot"), (r"lose", "loose"),
+    (r"don't", "dont"), (r"can't", "cant"), (r"doesn't", "doesnt"),
+    (r"I'm", "im"), (r"each other", "eachother"),
+]
+
+STRENGTHS = {"Light": 0.35, "Medium": 0.65, "Heavy": 1.0}
+
+
+def _match_case(model: str, word: str) -> str:
+    if model.isupper() and len(model) > 1:
+        return word.upper()
+    if model[:1].isupper():
+        return word[:1].upper() + word[1:]
+    return word
+
+
+def _generic_misspelling(word: str, rng: random.Random) -> str | None:
+    """A plausible slip for words not in MISSPELLINGS: drop a double letter,
+    flip ie/ei, or swap two middle letters."""
+    low = word.lower()
+    for i in range(len(low) - 1):
+        if low[i] == low[i + 1] and low[i].isalpha():
+            return word[:i] + word[i + 1:]
+    for a, b in (("ie", "ei"), ("ei", "ie")):
+        if a in low:
+            i = low.index(a)
+            return word[:i] + _match_case(word[i:i + 2], b) + word[i + 2:]
+    if len(word) >= 7:
+        i = rng.randint(2, len(word) - 4)
+        return word[:i] + word[i + 1] + word[i] + word[i + 2:]
+    return None
+
+
+def add_slips(text: str, spelling: bool, grammar: bool, strength: float,
+              rng: random.Random | None = None) -> str:
+    """Plant realistic spelling and/or grammar mistakes in text.
+
+    strength 0-1 scales how many: at 1.0 about one spelling slip per ~25
+    words and most grammar opportunities taken; at 0.35 roughly a third of that.
+    """
+    import re
+    rng = rng or random.Random()
+    if grammar:
+        for pattern, repl in GRAMMAR_SLIPS:
+            rx = re.compile(r"\b" + pattern + r"\b", re.IGNORECASE)
+            text = rx.sub(lambda m: (_match_case(m.group(0), repl)
+                                     if rng.random() < 0.55 * strength else m.group(0)),
+                          text)
+        # Drop the odd comma before a conjunction ("…, and" -> "… and").
+        text = re.sub(r", (and|but|so|or)\b",
+                      lambda m: (" " + m.group(1)) if rng.random() < 0.4 * strength
+                      else m.group(0), text)
+    if spelling:
+        words = list(re.finditer(r"[A-Za-z][A-Za-z']+", text))
+        budget = max(1, round(len(words) / 25 * strength)) if words else 0
+        known = [m for m in words if m.group(0).lower() in MISSPELLINGS]
+        other = [m for m in words if len(m.group(0)) >= 6 and m not in known]
+        rng.shuffle(known)
+        rng.shuffle(other)
+        picks: dict[int, str] = {}
+        for m in known + other:
+            if len(picks) >= budget:
+                break
+            w = m.group(0)
+            slip = (_match_case(w, MISSPELLINGS[w.lower()]) if w.lower() in MISSPELLINGS
+                    else _generic_misspelling(w, rng))
+            if slip and slip != w:
+                picks[m.start()] = slip
+        for m in sorted(words, key=lambda m: -m.start()):
+            if m.start() in picks:
+                text = text[:m.start()] + picks[m.start()] + text[m.end():]
+    return text
+
+
+def changed_spans(old: str, new: str) -> list[tuple[int, int]]:
+    """(start, end) char ranges in `new` that differ from `old`, word-level."""
+    import difflib
+    import re
+    tok = lambda s: [(m.start(), m.end(), m.group(0)) for m in re.finditer(r"\S+", s)]
+    a, b = tok(old), tok(new)
+    sm = difflib.SequenceMatcher(a=[t[2] for t in a], b=[t[2] for t in b], autojunk=False)
+    spans = []
+    for op, _i1, _i2, j1, j2 in sm.get_opcodes():
+        if op in ("replace", "insert") and j2 > j1:
+            spans.append((b[j1][0], b[j2 - 1][1]))
+    return spans
+
+
+OLLAMA_URL = "http://127.0.0.1:11434"
+AI_MODEL = "qwen2.5:0.5b"     # ~400 MB, fast on any recent laptop CPU
+AI_MODEL_SIZE = "≈400 MB"
+
+
+def _ollama(path: str, payload: dict | None = None, timeout: float = 120.0):
+    """POST (or GET when payload is None) to the local Ollama server."""
+    import urllib.request
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(OLLAMA_URL + path, data=data,
+                                 headers={"Content-Type": "application/json"})
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def ai_status(model: str = AI_MODEL) -> str:
+    """'ready', 'no-model' (Ollama runs, model missing) or 'off'."""
+    try:
+        with _ollama("/api/tags", timeout=1.5) as r:
+            names = {m.get("name") for m in json.load(r).get("models", [])}
+    except Exception:
+        return "off"
+    return "ready" if model in names or f"{model}:latest" in names else "no-model"
+
+
+def ai_pull(progress: Callable[[str], None], model: str = AI_MODEL) -> None:
+    """Download the model through Ollama, reporting progress text. Raises on failure."""
+    with _ollama("/api/pull", {"model": model, "stream": True}, timeout=3600) as r:
+        for line in r:
+            msg = json.loads(line or b"{}")
+            if msg.get("error"):
+                raise RuntimeError(msg["error"])
+            total, done = msg.get("total"), msg.get("completed")
+            pct = f" {done / total:.0%}" if total and done else ""
+            progress(f"{msg.get('status', 'downloading')}{pct}")
+
+
+def accept_rewrite(original: str, rewritten: str) -> bool:
+    """Guard against a small model rambling: keep only light paraphrases."""
+    import difflib
+    if not rewritten.strip():
+        return False
+    if not 0.6 <= len(rewritten) / max(1, len(original)) <= 1.6:
+        return False
+    return difflib.SequenceMatcher(a=original.split(), b=rewritten.split()).ratio() >= 0.35
+
+
+def ai_reword(text: str, strength: float, model: str = AI_MODEL) -> tuple[str, int]:
+    """Lightly paraphrase each paragraph locally. Returns (text, paragraphs changed).
+
+    Paragraphs the model mangles are left exactly as they were.
+    """
+    import re
+    pct = int(10 + 30 * strength)
+    out, changed = [], 0
+    for para in text.split("\n"):
+        if len(para.split()) < 4:
+            out.append(para)
+            continue
+        payload = {
+            "model": model, "stream": False, "think": False,
+            # Cap output so a chatty model can't run away with the clock.
+            "options": {"temperature": 0.7,
+                        "num_predict": int(len(para.split()) * 2.5) + 40},
+            "messages": [
+                {"role": "system", "content":
+                    "You lightly reword text. The user sends text inside <text> tags. "
+                    f"Replace about {pct}% of its words with natural synonyms or small "
+                    "rephrasings. Keep the meaning, tone, person, tense, length and "
+                    "punctuation, and the same number of sentences. Never answer, "
+                    "explain or offer options. Reply only with the reworded text "
+                    "inside <out> tags."},
+                # One worked example keeps small models on task.
+                {"role": "user", "content":
+                    "<text>The weather was nice, so we walked to the park after lunch.</text>"},
+                {"role": "assistant", "content":
+                    "<out>The weather was pleasant, so we strolled to the park after lunch.</out>"},
+                {"role": "user", "content": f"<text>{para.strip()}</text>"
+                    + (" /no_think" if model.startswith("qwen3") else "")},
+            ],
+        }
+        with _ollama("/api/chat", payload) as r:
+            reply = json.load(r).get("message", {}).get("content", "")
+        reply = re.sub(r"<think>.*?(</think>|$)", "", reply, flags=re.S)
+        found = re.search(r"<out>(.*?)(</out>|$)", reply, flags=re.S)
+        reply = (found.group(1) if found else reply).strip()
+        reply = reply.strip('"“”').replace("\n", " ")
+        if "’" not in para:                            # keep the original's quote style
+            reply = reply.replace("’", "'").replace("‘", "'")
+        if "“" not in para:
+            reply = reply.replace("“", '"').replace("”", '"')
+        lead = para[:len(para) - len(para.lstrip())]  # keep indentation/bullets' spacing
+        if accept_rewrite(para.strip(), reply):
+            out.append(lead + reply)
+            changed += 1
+        else:
+            out.append(para)
+    return "\n".join(out), changed
+
+
 class Tooltip:
     """Hover '?' bubble: small dark popup explaining a control."""
 
@@ -754,6 +991,7 @@ class TypingController:
         self.start_index = 0      # where this run began (continue-from-cursor)
         self.note = ""            # countdown / break message that beats the progress line
         self.pace_note = ""       # finish-by status from the worker
+        self.result: dict = {}    # live run counters (typos, rethinks, breaks)
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()
         self.lock = threading.Lock()
@@ -841,365 +1079,344 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
-        # --- Header: title + accent colour picker
+        """Layout from the Keymeleon Figma file: tabs on top, editor, status, actions."""
+        def font(size: int, weight: str = "normal"):
+            return ctk.CTkFont(size=size, weight=weight)
+
+        self.configure(fg_color=C["bg"])
+
+        # ---------------------------------------------------------- header
         header = ctk.CTkFrame(self, fg_color="transparent")
-        header.pack(fill="x", padx=24, pady=(22, 6))
-        title = ctk.CTkLabel(header, text="Keymeleon",
-                             font=ctk.CTkFont(size=24, weight="bold"))
-        title.pack(side="left")
-
-        self.accent_dot = ctk.CTkButton(
-            header, text="", width=28, height=28, corner_radius=14,
-            fg_color=ACCENT["main"], hover_color=ACCENT["hover"],
-            border_width=2, border_color="#3a3a3a",
-            command=self._toggle_accent_palette, cursor="hand2",
-        )
-        self.accent_dot.pack(side="right", pady=(6, 0))
-        Tooltip(self.accent_dot, "Accent color: click to change it.")
-        self.accent_palette = ctk.CTkFrame(header, fg_color="transparent")
-
-        self._palette_open = False
+        header.pack(fill="x", padx=24, pady=(18, 10))
+        self.logo = tk.Canvas(header, width=34, height=34, bg=C["bg"],
+                              highlightthickness=0, bd=0)
+        self.logo.pack(side="left")
+        titles = ctk.CTkFrame(header, fg_color="transparent")
+        titles.pack(side="left", padx=12)
+        ctk.CTkLabel(titles, text="Keymeleon", font=font(22, "bold"),
+                     text_color=C["text"], height=26).pack(anchor="w")
+        ctk.CTkLabel(titles, text="Human-like auto typer", font=font(12),
+                     text_color=C["faint"], height=16).pack(anchor="w")
+        dots = ctk.CTkFrame(header, fg_color="transparent")
+        dots.pack(side="right")
         self.accent_minis = {}
         for name, main, hover in ACCENT_CHOICES:
-            m = ctk.CTkButton(
-                self.accent_palette, text="", width=20, height=20,
-                corner_radius=10,
-                fg_color=main, hover_color=hover,
-                border_width=2,
-                border_color="white" if name == ACCENT["name"] else main,
-                command=lambda n=name: self._set_accent(n),
-                cursor="hand2",
-            )
-            m.pack(side="left", padx=3)
-            Tooltip(m, name, delay_ms=100)
-            self.accent_minis[name] = m
+            dot = ctk.CTkButton(dots, text="", width=18, height=18, corner_radius=9,
+                                fg_color=main, hover_color=hover, border_width=2,
+                                border_color=C["bg"], cursor="hand2",
+                                command=lambda n=name: self._set_accent(n))
+            dot.pack(side="left", padx=3)
+            Tooltip(dot, f"{name} accent", delay_ms=100)
+            self.accent_minis[name] = dot
 
-        # --- Settings card
-        card = ctk.CTkFrame(self, corner_radius=14, border_width=1,
-                            fg_color="#232323", border_color="#333333")
-        card.pack(fill="x", padx=24, pady=(8, 4))
-        card.grid_columnconfigure((0, 1, 2), weight=1, uniform="set")
+        # ------------------------------------------------------------ tabs
+        self.tab_seg = ctk.CTkSegmentedButton(
+            self, values=TABS, command=self._show_tab, height=34, corner_radius=17,
+            font=font(13, "bold"), fg_color=C["field"], text_color=C["text"],
+            selected_color=C["surface2"], selected_hover_color=C["surface2"],
+            unselected_color=C["field"], unselected_hover_color=C["surface"],
+        )
+        self.tab_seg.pack(fill="x", padx=24)
+        self.settings_card = ctk.CTkFrame(self, corner_radius=14, border_width=1,
+                                          fg_color=C["surface"], border_color=C["border"])
+        self.settings_card.pack(fill="x", padx=24, pady=(10, 0))
+        self.tabs = {name: ctk.CTkFrame(self.settings_card, fg_color="transparent")
+                     for name in TABS}
 
-        def info_bubble(parent) -> None:
-            q = ctk.CTkButton(
-                parent, text="?", width=22, height=22,
-                corner_radius=11, font=ctk.CTkFont(size=11, weight="bold"),
-                fg_color="#2e2e2e", hover_color="#3d3d3d",
-                text_color="#9a9a9a", border_width=1,
-                border_color="#3a3a3a", cursor="hand2",
-            )
-            q.pack(side="left", padx=(7, 0))
+        # --------------------------------------------------- small builders
+        def info_bubble(parent):
+            q = ctk.CTkButton(parent, text="?", width=18, height=18, corner_radius=9,
+                              font=font(10, "bold"), fg_color=C["surface2"],
+                              hover_color=C["border"], text_color=C["faint"],
+                              cursor="hand2")
+            q.pack(side="left", padx=(6, 0))
             return q
 
-        def header_with_tip(parent, row, col, text, tip, colspan=1):
-            frm = ctk.CTkFrame(parent, fg_color="transparent")
-            frm.grid(row=row, column=col, columnspan=colspan, sticky="w",
-                     padx=14, pady=(10, 2))
-            ctk.CTkLabel(frm, text=text, font=ctk.CTkFont(size=12),
-                         text_color="#9a9a9a").pack(side="left")
-            Tooltip(info_bubble(frm), tip)
-            return frm
-
-        def make_field(parent, row, col, label_text, default, tip):
-            header_with_tip(parent, row * 2, col, label_text, tip)
-            entry = ctk.CTkEntry(parent, corner_radius=9, height=32,
-                                 font=ctk.CTkFont(size=14),
-                                 fg_color="#1a1a1a", border_color="#3a3a3a")
-            entry.grid(row=row * 2 + 1, column=col, sticky="ew", padx=12, pady=(0, 2))
+        def field(parent, col, label, tip, default="", hint=""):
+            box = ctk.CTkFrame(parent, fg_color="transparent")
+            box.grid(row=0, column=col, sticky="ew", padx=6)
+            top = ctk.CTkFrame(box, fg_color="transparent")
+            top.pack(fill="x")
+            ctk.CTkLabel(top, text=label, font=font(12), text_color=C["muted"],
+                         height=18).pack(side="left")
+            Tooltip(info_bubble(top), tip)
+            entry = ctk.CTkEntry(box, height=34, corner_radius=9, font=font(14),
+                                 fg_color=C["field"], border_color=C["border"],
+                                 border_width=1, text_color=C["text"])
+            entry.pack(fill="x", pady=(5, 2))
             entry.insert(0, default)
-            return entry
+            hint_lbl = ctk.CTkLabel(box, text=hint, font=font(11), height=14,
+                                    text_color=C["faint"], anchor="w")
+            hint_lbl.pack(fill="x")
+            return entry, hint_lbl
 
-        self.error_entry = make_field(
-            card, 0, 0, "Typos  (% of chars)", "2",
-            "How often a keystroke goes wrong: rolled per letter/number. A typo hits a "
-            "neighboring key (or swaps a pair), then gets fixed using one of your armed "
-            "Fix-typos timings.\n\n2% is about one typo every 10 words. 0 = perfect typing.",
-        )
-        self.wpm_entry = make_field(
-            card, 0, 1, "Speed  (WPM)", "120",
-            "Target speed in words per minute (5 characters = 1 word). Each keystroke still "
-            "varies ±40% and punctuation adds pauses, so the measured speed lands close to "
-            "this number.",
-        )
-        header_with_tip(
-            card, 0, 2, "Countdown  (sec)",
-            "Seconds after Start to click into the target window before typing begins. "
-            "F7 cancels mid-countdown.",
-        )
-        self.countdown_entry = ctk.CTkEntry(
-            card, corner_radius=9, height=32, font=ctk.CTkFont(size=14),
-            fg_color="#1a1a1a", border_color="#3a3a3a",
-        )
-        self.countdown_entry.grid(row=1, column=2, sticky="ew", padx=12, pady=(0, 2))
-        self.countdown_entry.insert(0, "1")
+        def section(parent, text, tip=None):
+            frm = ctk.CTkFrame(parent, fg_color="transparent")
+            frm.pack(fill="x", padx=6, pady=(12, 6))
+            ctk.CTkLabel(frm, text=text, font=font(12), text_color=C["muted"],
+                         height=18).pack(side="left")
+            if tip:
+                Tooltip(info_bubble(frm), tip)
 
-        # Live plain-English hints under the typo / speed fields
-        self.typos_hint_label = ctk.CTkLabel(card, text="", anchor="w",
-                                             font=ctk.CTkFont(size=11),
-                                             text_color="#8a8a8a")
-        self.typos_hint_label.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 2))
-        self.speed_hint_label = ctk.CTkLabel(card, text="", anchor="w",
-                                             font=ctk.CTkFont(size=11),
-                                             text_color="#8a8a8a")
-        self.speed_hint_label.grid(row=2, column=1, sticky="ew", padx=14, pady=(0, 2))
+        def chips(parent, labels, command):
+            row = ctk.CTkFrame(parent, fg_color="transparent")
+            row.pack(fill="x", padx=2)
+            row.grid_columnconfigure(tuple(range(len(labels))), weight=1, uniform="chip")
+            out = {}
+            for i, label in enumerate(labels):
+                chip = ctk.CTkButton(row, text=label, height=34, corner_radius=17,
+                                     font=font(13), border_width=1, cursor="hand2",
+                                     command=lambda l=label: command(l))
+                chip.grid(row=0, column=i, sticky="ew", padx=4)
+                out[label] = chip
+            return out
 
-        # Wait-after fields (row 3/4), folded away by default to save height:
-        # the Style presets already set them.
-        self._wait_widgets: list = []
-        self.waits_button = ctk.CTkButton(
-            card, text="", width=10, height=22, fg_color="transparent",
-            hover_color="#2e2e2e", text_color="#9a9a9a", font=ctk.CTkFont(size=11),
-            command=lambda: self._show_waits(not self._waits_shown), cursor="hand2",
-        )
-        self.waits_button.grid(row=2, column=2, sticky="w", padx=8, pady=(0, 2))
-        self._waits_shown = True
-        self._wait_widgets.append(header_with_tip(
-            card, 3, 1, "Wait after Sentence  (sec)",
-            "Extra pause after . ! ? on top of the normal keystroke timing. Scaled randomly "
-            "each time, so sentences breathe instead of ticking evenly.",
-        ))
-        self.sent_entry = ctk.CTkEntry(
-            card, corner_radius=9, height=32, font=ctk.CTkFont(size=14),
-            fg_color="#1a1a1a", border_color="#3a3a3a",
-        )
-        self.sent_entry.grid(row=4, column=1, sticky="ew", padx=12, pady=(0, 10))
-        self._wait_widgets.append(self.sent_entry)
-        self.sent_entry.insert(0, "1")
-
-        self._wait_widgets.append(header_with_tip(
-            card, 3, 2, "Wait after Paragraph  (sec)",
-            "Extra pause after a newline, before starting the next paragraph. Structured "
-            "lines (lists, indented code) earn a little more.",
-        ))
-        self.para_entry = ctk.CTkEntry(
-            card, corner_radius=9, height=32, font=ctk.CTkFont(size=14),
-            fg_color="#1a1a1a", border_color="#3a3a3a",
-        )
-        self.para_entry.grid(row=4, column=2, sticky="ew", padx=12, pady=(0, 10))
-        self._wait_widgets.append(self.para_entry)
-        self.para_entry.insert(0, "3")
-
-        self._wait_widgets.append(header_with_tip(
-            card, 3, 0, "Wait after Punct.  (sec)",
-            "Extra pause after commas, semicolons, and colons. Same scale as the sentence wait.",
-        ))
-        self.punct_entry = ctk.CTkEntry(
-            card, corner_radius=9, height=32, font=ctk.CTkFont(size=14),
-            fg_color="#1a1a1a", border_color="#3a3a3a",
-        )
-        self.punct_entry.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 10))
-        self._wait_widgets.append(self.punct_entry)
-        self.punct_entry.insert(0, "1")
-
-        self._show_waits(False)
-
-        # Fix-typos chips (multi-select)
-        header_with_tip(
-            card, 5, 0, "Fix typos  (pick any)",
-            "When typos get repaired. Arm any combo: each typo randomly uses one armed "
-            "timing:\n\n• Instant: wrong key, immediate backspace.\n• End of Word / "
-            "Sentence / Paragraph: keeps typing, jumps back with arrow keys, fixes just "
-            "that character, jumps forward again.\n\nDelayed fixes rely on arrow keys, "
-            "word-jump and end-of-line keys behaving normally. Apps with auto-complete, "
-            "auto-closing brackets or soft word-wrap can confuse them; use Instant there.",
-            colspan=3,
-        )
-        fix_frame = ctk.CTkFrame(card, fg_color="transparent")
-        fix_frame.grid(row=6, column=0, columnspan=3, sticky="ew",
-                       padx=12, pady=(0, 10))
-        fix_frame.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="fix")
-
-        # Start in sync with the "Natural" style that's shown as selected.
-        self.fix_selected = {
-            label: label in PROFILES["Natural"]["modes"] for label, _m in FIX_LABELS
-        }
-        self.fix_chips = {}
-        for i, (label, _mode) in enumerate(FIX_LABELS):
-            chip = ctk.CTkButton(
-                fix_frame, text=label,
-                command=lambda l=label: self._toggle_fix(l),
-                height=34, corner_radius=17,
-                font=ctk.CTkFont(size=13),
-                border_width=1, cursor="hand2",
+        def segmented(parent, values, command=None):
+            seg = ctk.CTkSegmentedButton(
+                parent, values=values, command=command, height=34, corner_radius=17,
+                font=font(13), fg_color=C["field"], text_color=C["text"],
+                selected_color=ACCENT["main"], selected_hover_color=ACCENT["hover"],
+                unselected_color=C["field"], unselected_hover_color=C["surface2"],
             )
-            chip.grid(row=0, column=i, sticky="ew", padx=4, pady=3)
-            self.fix_chips[label] = chip
-        self._refresh_fix_chips()
+            seg.pack(fill="x", padx=6)
+            return seg
 
-        # Style presets
-        header_with_tip(
-            card, 7, 0, "Style",
-            "One-click personas that fill in speed, typo rate, fix timings, and how often "
-            "it pauses to 'think':\n\n• Careful: slow, rare typos, instant fixes.\n"
-            "• Natural: everyday pace, mixed fix timing.\n• Rushed: fast, sloppy, fixes at "
-            "word/sentence ends.\n• Hunt-and-peck: very slow, frequent searching pauses.",
-        )
-        self.style_seg = ctk.CTkSegmentedButton(
-            card, values=["Careful", "Natural", "Rushed", "Hunt-and-peck"],
-            command=self._apply_profile,
-            corner_radius=9, height=32, font=ctk.CTkFont(size=13),
-            fg_color="#1a1a1a", selected_color=ACCENT["main"],
-            selected_hover_color=ACCENT["hover"], unselected_color="#1a1a1a",
-            unselected_hover_color="#2e2e2e",
-        )
-        self.style_seg.grid(row=8, column=0, columnspan=3, sticky="ew",
-                            padx=12, pady=(0, 4))
+        def note(parent, text):
+            lbl = ctk.CTkLabel(parent, text=text, font=font(11), text_color=C["faint"],
+                               justify="left", anchor="w", wraplength=600)
+            lbl.pack(fill="x", padx=6, pady=(8, 0))
+            return lbl
+
+        def grid_row(parent, cols):
+            row = ctk.CTkFrame(parent, fg_color="transparent")
+            row.pack(fill="x", pady=(4, 0))
+            row.grid_columnconfigure(tuple(range(cols)), weight=1, uniform="f")
+            return row
+
+        # ------------------------------------------------------ Typing tab
+        tab = self.tabs["Typing"]
+        row = grid_row(tab, 3)
+        self.error_entry, self.typos_hint_label = field(
+            row, 0, "Typos  (% of chars)",
+            "How often a keystroke goes wrong: rolled per letter/number. A typo hits a "
+            "neighboring key, swaps a pair, doubles a key or skips one, then gets fixed "
+            "using one of your armed Fix-typos timings.\n\n2% is about one typo every "
+            "10 words. 0 = perfect typing.", "2")
+        self.wpm_entry, self.speed_hint_label = field(
+            row, 1, "Speed  (WPM)",
+            "Target speed in words per minute (5 characters = 1 word). Each keystroke "
+            "varies with finger movement and punctuation adds pauses, so the measured "
+            "speed lands close to this number.", "120")
+        self.countdown_entry, _ = field(
+            row, 2, "Countdown  (sec)",
+            "Seconds after Start to click into the target window before typing begins. "
+            "F7 cancels mid-countdown.", "1", "time to click the target")
+        section(tab, "Fix typos",
+                "When typos get repaired. Arm any combo: each typo randomly uses one "
+                "armed timing:\n\n• Instant: wrong key, immediate backspace.\n• End of "
+                "Word / Sentence / Paragraph: keeps typing, jumps back with arrow keys, "
+                "fixes just that character, jumps forward again.\n\nDelayed fixes rely "
+                "on arrow keys behaving normally. Apps with auto-complete or "
+                "auto-closing brackets can confuse them; use Instant there.")
+        self.fix_selected = {label: label in PROFILES["Natural"]["modes"]
+                             for label, _m in FIX_LABELS}
+        self.fix_chips = chips(tab, [l for l, _m in FIX_LABELS], self._toggle_fix)
+        section(tab, "Style",
+                "One-click personas that fill in speed, typo rate, fix timings, pauses "
+                "and how often it stops to 'think'.")
+        self.style_seg = segmented(tab, list(PROFILES), self._apply_profile)
         self.style_seg.set("Natural")
 
-        # Finish-by + human extras (row 9/10)
-        header_with_tip(
-            card, 9, 0, "Finish in  (min)",
-            "Optional. Enter minutes (e.g. 25) and Keymeleon paces itself to finish "
-            "the text in that much typing time, waits, typo fixes and breaks "
-            "included. It overrides Speed. Time you spend paused doesn't count.\n\n"
-            "Leave empty to type at the Speed setting.",
-        )
-        self.finish_entry = ctk.CTkEntry(
-            card, corner_radius=9, height=32, font=ctk.CTkFont(size=14),
-            fg_color="#1a1a1a", border_color="#3a3a3a", placeholder_text="off",
-        )
-        self.finish_entry.grid(row=10, column=0, sticky="ew", padx=12, pady=(0, 14))
-        header_with_tip(
-            card, 9, 1, "Human extras",
-            "• Take breaks: every 3–8 minutes of typing, at the end of a sentence, "
-            "it stops for 10–60 seconds like a person stretching.\n"
-            "• Rethink words: now and then it deletes the last word or two and "
-            "retypes them, so a document's edit history looks like real writing.",
-            colspan=2,
-        )
-        extras = ctk.CTkFrame(card, fg_color="transparent")
-        extras.grid(row=10, column=1, columnspan=2, sticky="w", padx=12, pady=(0, 14))
+        # ---------------------------------------------------- Humanize tab
+        tab = self.tabs["Humanize"]
+        row = grid_row(tab, 4)
+        self.finish_entry, self.finish_hint_label = field(
+            row, 0, "Finish in (min)",
+            "Optional. Enter minutes (e.g. 25) and Keymeleon paces itself to finish the "
+            "text in that much typing time, waits, typo fixes and breaks included. It "
+            "overrides Speed. Time you spend paused doesn't count.\n\nLeave empty to "
+            "type at the Speed setting.")
+        self.finish_entry.configure(placeholder_text="off")
+        self.punct_entry, _ = field(row, 1, "Wait: punct.",
+                                    "Extra pause (seconds) after , ; : — scaled randomly "
+                                    "each time.", "1", "after , ; :")
+        self.sent_entry, _ = field(row, 2, "Wait: sentence",
+                                   "Extra pause (seconds) after . ! ? so sentences "
+                                   "breathe instead of ticking evenly.", "1", "after . ! ?")
+        self.para_entry, _ = field(row, 3, "Wait: paragraph",
+                                   "Extra pause (seconds) after a new line. Lists and "
+                                   "indented lines earn a little more.", "3", "after a new line")
+        section(tab, "Human extras")
+        extras = ctk.CTkFrame(tab, fg_color="transparent")
+        extras.pack(fill="x", padx=6)
         self.breaks_var = ctk.BooleanVar(value=False)
-        self.breaks_switch = ctk.CTkSwitch(
-            extras, text="Take breaks", variable=self.breaks_var,
-            progress_color=ACCENT["main"], font=ctk.CTkFont(size=12),
-        )
-        self.breaks_switch.pack(side="left", padx=(0, 14))
+        self.breaks_switch = ctk.CTkSwitch(extras, text="Take breaks",
+                                           variable=self.breaks_var, font=font(13),
+                                           progress_color=ACCENT["main"])
+        self.breaks_switch.pack(side="left", padx=(0, 24))
         self.rethink_var = ctk.BooleanVar(value=False)
-        self.rethink_switch = ctk.CTkSwitch(
-            extras, text="Rethink words", variable=self.rethink_var,
-            progress_color=ACCENT["main"], font=ctk.CTkFont(size=12),
-        )
+        self.rethink_switch = ctk.CTkSwitch(extras, text="Rethink words",
+                                            variable=self.rethink_var, font=font(13),
+                                            progress_color=ACCENT["main"])
         self.rethink_switch.pack(side="left")
-        self.finish_entry.bind("<KeyRelease>", lambda _e: self._update_hints())
+        note(tab, "Breaks: 10–60 s every 3–8 min, at a sentence end. Rethinks: now and "
+                  "then deletes the last word or two and retypes them, so a document's "
+                  "edit history looks like real writing.")
 
-        self.error_entry.bind("<KeyRelease>", lambda _e: self._update_hints())
-        self.wpm_entry.bind("<KeyRelease>", lambda _e: self._update_hints())
-        # Snap out-of-range values back when the field loses focus
-        self.error_entry.bind("<FocusOut>", lambda _e: self._clamp_hints())
-        self.wpm_entry.bind("<FocusOut>", lambda _e: self._clamp_hints())
+        # ------------------------------------------------- AI touch-up tab
+        tab = self.tabs["AI touch-up"]
+        self.engine_row = ctk.CTkFrame(tab, fg_color=mix(ACCENT["main"], C["surface"], 0.82),
+                                       corner_radius=10)
+        self.engine_row.pack(fill="x", padx=6, pady=(4, 0))
+        self.engine_dot = ctk.CTkLabel(self.engine_row, text="●", font=font(12),
+                                       text_color=C["faint"], width=14)
+        self.engine_dot.pack(side="left", padx=(12, 6), pady=6)
+        self.engine_label = ctk.CTkLabel(self.engine_row, text="Checking for local AI…",
+                                         font=font(12), text_color=C["text"], anchor="w")
+        self.engine_label.pack(side="left", fill="x", expand=True)
+        self.engine_button = ctk.CTkButton(self.engine_row, text="Check again", width=110,
+                                           height=26, corner_radius=13, font=font(12),
+                                           fg_color=C["surface2"], hover_color=C["border"],
+                                           text_color=C["text"], command=self._ai_action)
+        self.engine_button.pack(side="right", padx=8, pady=6)
+        section(tab, "Change the text before typing",
+                "• Reword some words: a small AI model on this computer swaps some words "
+                "for synonyms (needs the free Ollama app; nothing leaves your machine).\n"
+                "• Spelling slips: plants realistic misspellings (recieve, definately…).\n"
+                "• Grammar slips: its/it's, their/there, could of, a missing comma…\n\n"
+                "Unlike keystroke typos, these stay in the typed text.")
+        self.ai_selected = {"Reword some words": True, "Spelling slips": True,
+                            "Grammar slips": False}
+        self.ai_chips = chips(tab, list(self.ai_selected), self._toggle_ai_option)
+        section(tab, "Strength")
+        self.strength_seg = segmented(tab, list(STRENGTHS))
+        self.strength_seg.set("Light")
+        apply_row = ctk.CTkFrame(tab, fg_color="transparent")
+        apply_row.pack(fill="x", padx=6, pady=(12, 0))
+        self.touch_button = ctk.CTkButton(
+            apply_row, text="✦  Touch up text", height=40, corner_radius=20,
+            font=font(14, "bold"), fg_color=ACCENT["main"], hover_color=ACCENT["hover"],
+            text_color="white", command=self._touch_up)
+        self.touch_button.pack(side="left", fill="x", expand=True)
+        self.undo_button = ctk.CTkButton(
+            apply_row, text="Undo", width=96, height=40, corner_radius=20, font=font(14),
+            fg_color=C["surface2"], hover_color=C["border"], text_color=C["text"],
+            state="disabled", command=self._undo_touch_up)
+        self.undo_button.pack(side="left", padx=(10, 0))
+        note(tab, "Changed words light up in the editor. Spelling and grammar slips work "
+                  "without AI; rewording needs the optional local model.")
+        self._undo_stack: list[str] = []
+        self._refresh_fix_chips()
 
-        # --- Char / word counter
-
-        # --- Text box
-        self.text_input = ctk.CTkTextbox(
-            self, wrap="word", corner_radius=14, border_width=1,
-            fg_color="#1e1e1e", border_color="#333333",
-            text_color="#e8e8e8", font=ctk.CTkFont(family=MONO_FONT, size=13),
-            height=240,
-        )
-        self.text_input.insert("1.0", DEFAULT_SAMPLE)
-        self.text_input.bind("<KeyRelease>", lambda _e: self._update_counts())
-        # Tag used to colour the characters already typed
-        self.text_input.tag_config("done", foreground=ACCENT["main"])
-
-        # --- Paste / Clear toolbar
-        toolbar = ctk.CTkFrame(self, fg_color="transparent")
-        small_btn = dict(
-            height=28, corner_radius=14, font=ctk.CTkFont(size=12),
-            fg_color="transparent", border_width=1,
-            border_color="#3a3a3a", text_color="#9a9a9a",
-            hover_color="#2e2e2e", cursor="hand2",
-        )
-        self.paste_button = ctk.CTkButton(toolbar, text="Paste", width=90,
-                                          command=self._paste_clipboard, **small_btn)
-        self.paste_button.pack(side="right", padx=(6, 0))
-        self.clear_button = ctk.CTkButton(toolbar, text="Clear", width=90,
-                                          command=self._clear_text, **small_btn)
-        self.clear_button.pack(side="right")
-        self.from_cursor_button = ctk.CTkButton(
-            toolbar, text="▶  From cursor", width=120,
-            command=self._start_from_cursor, **small_btn)
+        # ----------------------------------------------------- editor card
+        editor = ctk.CTkFrame(self, corner_radius=14, border_width=1,
+                              fg_color=C["surface"], border_color=C["border"])
+        toolbar = ctk.CTkFrame(editor, fg_color="transparent")
+        toolbar.pack(fill="x", padx=12, pady=(10, 2))
+        ghost = dict(height=28, corner_radius=14, font=font(12), fg_color=C["surface"],
+                     border_width=1, border_color=C["border"], text_color=C["muted"],
+                     hover_color=C["surface2"], cursor="hand2")
+        self.from_cursor_button = ctk.CTkButton(toolbar, text="▶  From cursor", width=118,
+                                                command=self._start_from_cursor, **ghost)
         self.from_cursor_button.pack(side="left")
-        self.counts_label = ctk.CTkLabel(toolbar, text="0 chars  ·  0 words",
-                                         font=ctk.CTkFont(size=12),
-                                         text_color="#8a8a8a")
-        self.counts_label.pack(side="left", padx=12)
         Tooltip(self.from_cursor_button,
                 "Start typing from where the text cursor is, instead of from the top. "
                 "After Stop, the cursor sits right where typing stopped, so this "
                 "carries on seamlessly. Shortcut: Ctrl+Shift+Enter.")
+        self.counts_label = ctk.CTkLabel(toolbar, text="", font=font(12),
+                                         text_color=C["faint"])
+        self.counts_label.pack(side="left", padx=12)
+        self.paste_button = ctk.CTkButton(toolbar, text="Paste", width=74,
+                                          command=self._paste_clipboard, **ghost)
+        self.paste_button.pack(side="right", padx=(6, 0))
+        self.clear_button = ctk.CTkButton(toolbar, text="Clear", width=74,
+                                          command=self._clear_text, **ghost)
+        self.clear_button.pack(side="right")
+        self.text_input = ctk.CTkTextbox(
+            editor, wrap="word", corner_radius=0, border_width=0, fg_color=C["surface"],
+            text_color=C["text"], font=ctk.CTkFont(family=MONO_FONT, size=13),
+            scrollbar_button_color=C["border"], height=120, undo=True)
+        self.text_input.pack(fill="both", expand=True, padx=8, pady=(0, 10))
+        self.text_input.insert("1.0", DEFAULT_SAMPLE)
+        self.text_input.bind("<KeyRelease>", lambda _e: self._update_counts())
+        self._config_text_tags()
 
-        # --- Progress + status
-        self.progress = ctk.CTkProgressBar(self, height=8, corner_radius=4,
-                                           fg_color="#2a2a2a",
+        # ----------------------------------------------------- status card
+        status = ctk.CTkFrame(self, corner_radius=14, border_width=1,
+                              fg_color=C["surface"], border_color=C["border"])
+        self.progress = ctk.CTkProgressBar(status, height=8, corner_radius=4,
+                                           fg_color=C["surface2"],
                                            progress_color=ACCENT["main"])
+        self.progress.pack(fill="x", padx=14, pady=(14, 8))
         self.progress.set(0)
-        self.status_label = ctk.CTkLabel(
-            self, text="Paste text, press Start, then click the target window.",
-            font=ctk.CTkFont(size=12),
-            text_color="#8a8a8a", anchor="w",
-        )
+        self._shown_progress = 0.0
+        line = ctk.CTkFrame(status, fg_color="transparent")
+        line.pack(fill="x", padx=12, pady=(0, 10))
+        self.status_dot = ctk.CTkLabel(line, text="●", font=font(12), width=12,
+                                       text_color=C["faint"])
+        self.status_dot.pack(side="left", padx=(2, 6))
+        self.stat_labels = {}
+        for key, caption in (("typos", "TYPOS"), ("left", "LEFT"), ("wpm", "WPM")):
+            box = ctk.CTkFrame(line, fg_color=C["surface2"], corner_radius=10)
+            box.pack(side="right", padx=(6, 0))
+            val = ctk.CTkLabel(box, text="—", font=font(15, "bold"),
+                               text_color=C["text"], height=18, width=46)
+            val.pack(padx=10, pady=(6, 0))
+            ctk.CTkLabel(box, text=caption, font=font(9), text_color=C["faint"],
+                         height=12).pack(padx=10, pady=(0, 6))
+            self.stat_labels[key] = val
+        self.status_label = ctk.CTkLabel(line, text="", font=font(12), anchor="w",
+                                         justify="left", text_color=C["muted"],
+                                         wraplength=380)
+        self.status_label.pack(side="left", fill="x", expand=True)
 
-        # --- Start / Pause / Stop
-        btns = ctk.CTkFrame(self, fg_color="transparent")
+        # ---------------------------------------------------------- actions
+        actions = ctk.CTkFrame(self, fg_color="transparent")
+        big = dict(height=46, corner_radius=23, font=font(14, "bold"))
         self.start_button = ctk.CTkButton(
-            btns, text="▶  Start   (F6)", command=self.start_typing,
-            width=170, height=44, corner_radius=22,
-            font=ctk.CTkFont(size=14, weight="bold"),
+            actions, text="▶  Start   F6", command=self.start_typing,
             fg_color=ACCENT["main"], hover_color=ACCENT["hover"], text_color="white",
-        )
-        self.start_button.pack(side="left", padx=8)
+            border_width=2, border_color=ACCENT["main"], **big)
+        self.start_button.pack(side="left", fill="x", expand=True)
         Tooltip(self.start_button,
                 f"Global hotkeys work from any app: {HOTKEY_HINT} start/pause "
                 "and stop. Inside this window: Ctrl+Enter starts, Esc stops. "
                 "Emergency stop: flick the mouse into a screen corner.")
         self.pause_button = ctk.CTkButton(
-            btns, text="Pause  (F6)", command=self.toggle_pause,
-            width=140, height=44, corner_radius=22,
-            font=ctk.CTkFont(size=14),
-            fg_color="#2e2e2e", hover_color="#3d3d3d",
-            text_color="#e8e8e8", state="disabled",
-        )
-        self.pause_button.pack(side="left", padx=8)
+            actions, text="Pause  (F6)", command=self.toggle_pause, width=130,
+            fg_color=C["surface2"], hover_color=C["border"], text_color=C["text"],
+            state="disabled", **big)
+        self.pause_button.pack(side="left", padx=(10, 0))
         self.stop_button = ctk.CTkButton(
-            btns, text="Stop  (F7)", command=self.stop_typing,
-            width=120, height=44, corner_radius=22,
-            font=ctk.CTkFont(size=14),
-            fg_color="#2e2e2e", hover_color="#5e2c2c",
-            text_color="#f48771", state="disabled",
-        )
-        self.stop_button.pack(side="left", padx=8)
+            actions, text="Stop  (F7)", command=self.stop_typing, width=116,
+            fg_color=C["surface2"], hover_color=C["danger_soft"], text_color=C["danger"],
+            state="disabled", **big)
+        self.stop_button.pack(side="left", padx=(10, 0))
 
-        # --- Footer switches
+        # ----------------------------------------------------------- footer
         footer = ctk.CTkFrame(self, fg_color="transparent")
         self.topmost_var = ctk.BooleanVar(value=False)
         self.topmost_switch = ctk.CTkSwitch(
-            footer, text="Always on top",
-            variable=self.topmost_var,
-            command=self._apply_topmost,
-            progress_color=ACCENT["main"],
-            font=ctk.CTkFont(size=12),
-        )
-        self.topmost_switch.pack(side="left", padx=10)
+            footer, text="Always on top", variable=self.topmost_var,
+            command=self._apply_topmost, progress_color=ACCENT["main"], font=font(12))
+        self.topmost_switch.pack(side="left", padx=12)
         self.focus_guard_var = ctk.BooleanVar(value=HAS_FOCUS_GUARD)
         self._sync_focus_guard()
         self.focus_guard_switch = ctk.CTkSwitch(
-            footer, text="Pause if focus leaves target",
-            variable=self.focus_guard_var, command=self._sync_focus_guard,
-            font=ctk.CTkFont(size=12),
-            progress_color=ACCENT["main"],
-            state="normal" if HAS_FOCUS_GUARD else "disabled",
-        )
-        self.focus_guard_switch.pack(side="left", padx=10)
-        Tooltip(
-            self.focus_guard_switch,
-            "Safety net: if another window steals focus mid-run (a popup, a stray click), "
-            "typing auto-pauses instead of spraying keystrokes into the wrong place. Click "
-            "the target and press F6 to resume.",
-        )
+            footer, text="Pause if focus leaves target", variable=self.focus_guard_var,
+            command=self._sync_focus_guard, font=font(12), progress_color=ACCENT["main"],
+            state="normal" if HAS_FOCUS_GUARD else "disabled")
+        self.focus_guard_switch.pack(side="left", padx=12)
+        Tooltip(self.focus_guard_switch,
+                "Safety net: if another window steals focus mid-run (a popup, a stray "
+                "click), typing auto-pauses instead of spraying keystrokes into the "
+                "wrong place. Click the target and press F6 to resume.")
 
-        # In-window shortcuts
+        # Events
+        for entry in (self.error_entry, self.wpm_entry, self.finish_entry):
+            entry.bind("<KeyRelease>", lambda _e: self._update_hints())
+        self.error_entry.bind("<FocusOut>", lambda _e: self._clamp_hints())
+        self.wpm_entry.bind("<FocusOut>", lambda _e: self._clamp_hints())
         self.bind("<Control-Return>", lambda _e: self.start_typing())
         self.bind("<Control-Shift-Return>", lambda _e: self._start_from_cursor())
         if IS_MAC:
@@ -1207,23 +1424,216 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             self.bind("<Command-Shift-Return>", lambda _e: self._start_from_cursor())
         self.bind("<Escape>", lambda _e: self.stop_typing())
 
-        # Layout: bottom controls are packed first, from the bottom up, so on
-        # short screens the text box shrinks instead of Start getting cut off.
-        footer.pack(side="bottom", pady=(0, 16))
-        btns.pack(side="bottom", pady=10)
-        self.status_label.pack(side="bottom", fill="x", padx=28, pady=(0, 4))
-        self.progress.pack(side="bottom", fill="x", padx=28, pady=(8, 2))
-        toolbar.pack(side="bottom", fill="x", padx=28, pady=(0, 2))
-        self.text_input.pack(fill="both", expand=True, padx=24, pady=6)
+        # Bottom-up packing: on short screens the editor shrinks, not Start.
+        footer.pack(side="bottom", pady=(8, 14))
+        actions.pack(side="bottom", fill="x", padx=24, pady=(10, 0))
+        status.pack(side="bottom", fill="x", padx=24, pady=(10, 0))
+        editor.pack(fill="both", expand=True, padx=24, pady=(10, 0))
 
-    def _show_waits(self, show: bool) -> None:
-        if show == self._waits_shown:
+        self._draw_logo()
+        self._paint_accent_minis()
+        self._show_tab("Typing")
+        self._pulse()
+
+    # ------------------------------------------------------- look & effects
+    def _draw_logo(self) -> None:
+        """Gradient disc (accent → blue), drawn line by line on a Canvas."""
+        cv, r = self.logo, 17
+        cv.delete("all")
+        for x in range(34):
+            half = max(0.0, r * r - (x - r + 0.5) ** 2) ** 0.5
+            if half:
+                cv.create_line(x, r - half, x, r + half,
+                               fill=mix(ACCENT["main"], "#388bfd", x / 33))
+        cv.create_text(r, r, text="K", fill="white", font=(UI_FONT, 15, "bold"))
+
+    def _paint_accent_minis(self) -> None:
+        for name, dot in self.accent_minis.items():
+            dot.configure(border_color=C["text"] if name == ACCENT["name"] else C["bg"])
+
+    def _config_text_tags(self) -> None:
+        tb = self.text_input
+        tb.tag_config("done", foreground=ACCENT["main"])
+        tb.tag_config("fresh", foreground=mix(ACCENT["hover"], "#ffffff", 0.45))
+        tb.tag_config("changed", background=mix(ACCENT["main"], C["surface"], 0.6))
+
+    def _show_tab(self, name: str) -> None:
+        for tab_name, frame in self.tabs.items():
+            if tab_name == name:
+                frame.pack(fill="x", padx=10, pady=(4, 14))
+            else:
+                frame.pack_forget()
+        self.tab_seg.set(name)
+        # Brief accent flash on the card border as the panel swaps.
+        self.settings_card.configure(border_color=ACCENT["main"])
+        self.after(220, lambda: self.settings_card.configure(border_color=C["border"]))
+        if name == "AI touch-up":
+            self._ai_refresh()
+
+    def _pulse(self) -> None:
+        """Heartbeat effects: status dot while typing, Start glow in countdown."""
+        c = self.controller
+        self._pulse_on = not getattr(self, "_pulse_on", False)
+        if c.is_typing and c.pause_event.is_set():
+            dot = "#d29922"                                   # amber: paused
+        elif c.is_typing:
+            dot = ACCENT["hover"] if self._pulse_on else mix(ACCENT["main"], C["surface"], 0.5)
+        else:
+            dot = getattr(self, "_idle_dot", C["faint"])
+        self.status_dot.configure(text_color=dot)
+        counting = c.is_typing and c.note.startswith("Starting")
+        self.start_button.configure(
+            border_color=(ACCENT["hover"] if counting and self._pulse_on else ACCENT["main"]),
+            fg_color=(ACCENT["hover"] if counting and self._pulse_on else ACCENT["main"]))
+        self.after(450, self._pulse)
+
+    def _fade_changed(self, step: int = 0) -> None:
+        """Fade the touch-up highlight back into the editor background."""
+        steps = 12
+        if step >= steps:
+            self.text_input.tag_remove("changed", "1.0", "end")
+            self.text_input.tag_config("changed",
+                                       background=mix(ACCENT["main"], C["surface"], 0.6))
             return
-        self._waits_shown = show
-        for widget in self._wait_widgets:
-            widget.grid() if show else widget.grid_remove()
-        self.waits_button.configure(
-            text="Fine-tune pauses  ▾" if show else "Fine-tune pauses  ▸")
+        self.text_input.tag_config(
+            "changed", background=mix(ACCENT["main"], C["surface"], 0.6 + 0.4 * step / steps))
+        self.after(90, lambda: self._fade_changed(step + 1))
+
+    # --------------------------------------------------------- AI touch-up
+    def _toggle_ai_option(self, label: str) -> None:
+        self.ai_selected[label] = not self.ai_selected[label]
+        self._refresh_fix_chips()
+
+    def _ai_refresh(self) -> None:
+        """Check Ollama in the background and update the engine row."""
+        if getattr(self, "_ai_busy", False):
+            return
+        def work():
+            state = ai_status()
+            self._ui_call(self._ai_show_state, state)
+        threading.Thread(target=work, name="ai-status", daemon=True).start()
+
+    def _ai_show_state(self, state: str, detail: str = "") -> None:
+        self._ai_state = state
+        texts = {
+            "ready": (f"Local AI ready · {AI_MODEL} · runs offline", ACCENT["hover"], "Check again"),
+            "no-model": (f"Ollama found · model {AI_MODEL} not downloaded ({AI_MODEL_SIZE})",
+                         "#d29922", "Download"),
+            "off": ("Local AI is off · install the free Ollama app to enable rewording",
+                    C["faint"], "Get Ollama"),
+            "busy": (detail or "Working…", "#d29922", "Please wait"),
+        }
+        text, color, button = texts[state]
+        self.engine_label.configure(text=text)
+        self.engine_dot.configure(text_color=color)
+        self.engine_button.configure(text=button,
+                                     state="disabled" if state == "busy" else "normal")
+
+    def _ai_action(self) -> None:
+        state = getattr(self, "_ai_state", "off")
+        if state == "off":
+            import webbrowser
+            webbrowser.open("https://ollama.com/download")
+            self._set_status("Install Ollama, open it, then press Check again.")
+            self.engine_button.configure(text="Check again")
+            self._ai_state = "recheck"
+        elif state == "no-model":
+            if not messagebox.askyesno(
+                    "Download AI model",
+                    f"Download {AI_MODEL} ({AI_MODEL_SIZE}) through Ollama?\n\n"
+                    "It's a one-time download and runs fully offline afterwards."):
+                return
+            self._ai_busy = True
+            self._ai_show_state("busy", "Downloading model…")
+
+            def work():
+                try:
+                    ai_pull(lambda msg: self._ui_call(self._ai_show_state, "busy",
+                                                      f"Downloading {AI_MODEL}: {msg}"))
+                    state, err = ai_status(), None
+                except Exception as exc:
+                    state, err = ai_status(), exc
+                self._ai_busy = False
+                self._ui_call(self._ai_show_state, state)
+                if err:
+                    self._set_status(f"Model download failed: {err}")
+            threading.Thread(target=work, name="ai-pull", daemon=True).start()
+        else:
+            self._ai_refresh()
+
+    def _touch_up(self) -> None:
+        if self.controller.is_typing or getattr(self, "_ai_busy", False):
+            return
+        opts = self.ai_selected
+        if not any(opts.values()):
+            self._set_status("Pick at least one touch-up option.")
+            return
+        original = self.text_input.get("1.0", "end-1c")
+        if not original.strip():
+            self._set_status("Nothing to touch up: the editor is empty.")
+            return
+        strength = STRENGTHS.get(self.strength_seg.get(), 0.35)
+        reword = opts["Reword some words"]
+        if reword and getattr(self, "_ai_state", "") != "ready":
+            reword = False
+            if not (opts["Spelling slips"] or opts["Grammar slips"]):
+                messagebox.showinfo("Local AI needed",
+                                    "Rewording needs the local AI model. Use the button "
+                                    "in the AI touch-up tab to set it up.")
+                return
+        self._ai_busy = True
+        self.touch_button.configure(state="disabled", text="✦  Working…")
+
+        def work():
+            text, note = original, ""
+            try:
+                if reword:
+                    self._ui_call(self._ai_show_state, "busy", "Rewording with local AI…")
+                    text, n = ai_reword(text, strength)
+                    note = f"reworded {n} paragraph{'s' if n != 1 else ''}"
+                text = add_slips(text, opts["Spelling slips"], opts["Grammar slips"],
+                                 strength)
+                err = None
+            except Exception as exc:
+                err = exc
+            self._ai_busy = False
+            self._ui_call(self._apply_touch_up, original, text, note, err, reword)
+        threading.Thread(target=work, name="touch-up", daemon=True).start()
+
+    def _apply_touch_up(self, original: str, text: str, note: str,
+                        err: Exception | None, reworded: bool) -> None:
+        self.touch_button.configure(state="normal", text="✦  Touch up text")
+        if reworded:
+            self._ai_refresh()
+        if err is not None:
+            self._set_status(f"Touch-up failed: {err}")
+            return
+        if self.text_input.get("1.0", "end-1c") != original:
+            self._set_status("The text changed while touching up — try again.")
+            return
+        spans = changed_spans(original, text)
+        if not spans:
+            self._set_status("Touch-up found nothing to change. Try a stronger setting.")
+            return
+        self._undo_stack.append(original)
+        self.undo_button.configure(state="normal")
+        self.text_input.delete("1.0", "end")
+        self.text_input.insert("1.0", text)
+        for start, end in spans:
+            self.text_input.tag_add("changed", f"1.0+{start}c", f"1.0+{end}c")
+        self.after(1800, self._fade_changed)
+        self._update_counts()
+        bits = [b for b in (note, f"{len(spans)} change{'s' if len(spans) != 1 else ''}") if b]
+        self._set_status("Touched up: " + ", ".join(bits) + ". Undo restores the original.")
+
+    def _undo_touch_up(self) -> None:
+        if not self._undo_stack or self.controller.is_typing:
+            return
+        self.text_input.delete("1.0", "end")
+        self.text_input.insert("1.0", self._undo_stack.pop())
+        self.undo_button.configure(state="normal" if self._undo_stack else "disabled")
+        self._update_counts()
+        self._set_status("Touch-up undone.")
 
     def _sync_focus_guard(self) -> None:
         if self.focus_guard_var.get():
@@ -1234,38 +1644,27 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
     def _apply_topmost(self) -> None:
         self.attributes("-topmost", bool(self.topmost_var.get()))
 
-    def _toggle_accent_palette(self) -> None:
-        if self._palette_open:
-            self.accent_palette.pack_forget()
-            self._palette_open = False
-            return
-        self.accent_palette.pack(side="right", padx=(0, 10), pady=(6, 0))
-        self._palette_open = True
-
     def _set_accent(self, name: str) -> None:
         for n, main, hover in ACCENT_CHOICES:
             if n == name:
                 ACCENT.update({"name": n, "main": main, "hover": hover})
                 break
-        self.accent_dot.configure(fg_color=ACCENT["main"],
-                                  hover_color=ACCENT["hover"])
-        for mini_name, mini in self.accent_minis.items():
-            mini_main = {n: md for n, md, _h in ACCENT_CHOICES}[mini_name]
-            mini.configure(border_color="white" if mini_name == ACCENT["name"]
-                           else mini_main)
-        self.start_button.configure(fg_color=ACCENT["main"],
-                                    hover_color=ACCENT["hover"])
+        self._paint_accent_minis()
+        self._draw_logo()
+        for btn in (self.start_button, self.touch_button):
+            btn.configure(fg_color=ACCENT["main"], hover_color=ACCENT["hover"])
+        self.start_button.configure(border_color=ACCENT["main"])
         self.progress.configure(progress_color=ACCENT["main"])
-        self.style_seg.configure(selected_color=ACCENT["main"],
-                                 selected_hover_color=ACCENT["hover"])
+        for seg in (self.style_seg, self.strength_seg):
+            seg.configure(selected_color=ACCENT["main"], selected_hover_color=ACCENT["hover"])
         for switch in (self.topmost_switch, self.focus_guard_switch,
                        self.breaks_switch, self.rethink_switch):
             switch.configure(progress_color=ACCENT["main"])
+        self.engine_row.configure(fg_color=mix(ACCENT["main"], C["surface"], 0.82))
         self._refresh_fix_chips()
-        self.text_input.tag_config("done", foreground=ACCENT["main"])
-        if self._palette_open:
-            self.accent_palette.pack_forget()
-            self._palette_open = False
+        self._config_text_tags()
+        if getattr(self, "_ai_state", None) in ("ready", "no-model", "off"):
+            self._ai_show_state(self._ai_state)
         self._set_status(f"Accent: {ACCENT['name']}.")
 
     def _paste_clipboard(self) -> None:
@@ -1321,8 +1720,11 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             with c.lock:
                 idx = min(c.current_index, len(c.current_text))
             tb.tag_remove("done", "1.0", "end")
+            tb.tag_remove("fresh", "1.0", "end")
             if idx > 0:
                 tb.tag_add("done", "1.0", f"1.0+{idx}c")
+                # The last few typed characters glow brighter, like a cursor trail.
+                tb.tag_add("fresh", f"1.0+{max(0, idx - 4)}c", f"1.0+{idx}c")
             if follow and idx > 0:
                 tb.mark_set("insert", f"1.0+{idx}c")
                 tb.see("insert")
@@ -1332,6 +1734,7 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
     def _clear_paint(self) -> None:
         try:
             self.text_input.tag_remove("done", "1.0", "end")
+            self.text_input.tag_remove("fresh", "1.0", "end")
         except Exception:
             return
 
@@ -1370,16 +1773,17 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             if minutes:
                 n = len(self.text_input.get("1.0", "end-1c"))
                 wpm = n / 5.0 / minutes
-                warn = "  (faster than humanly plausible!)" if wpm > 200 else ""
-                self.speed_hint_label.configure(
-                    text=f"finish-by pace: ~{wpm:.0f} WPM{warn}")
+                warn = " — too fast!" if wpm > 200 else ""
+                self.finish_hint_label.configure(text=f"pace ≈ {wpm:.0f} WPM{warn}")
+                self.speed_hint_label.configure(text="set by Finish in (Humanize tab)")
                 return
+            self.finish_hint_label.configure(text="")
             wpm = float(self.wpm_entry.get())
             error_rate = float(self.error_entry.get()) / 100.0
             lo, hi = wpm_to_delays(wpm, error_rate)
             avg_ms = (lo + hi) / 2.0 * 1000
             self.speed_hint_label.configure(
-                text=f"~{avg_ms:.0f} ms/key  ({lo:.2f}–{hi:.2f}s)")
+                text=f"~{avg_ms:.0f} ms per key")
         except (ValueError, IndexError, AttributeError):
             return
 
@@ -1405,13 +1809,16 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         self._refresh_fix_chips()
 
     def _refresh_fix_chips(self) -> None:
-        for label, chip in self.fix_chips.items():
-            if self.fix_selected[label]:
-                chip.configure(fg_color=ACCENT["main"], hover_color=ACCENT["hover"],
-                               text_color="white", border_color=ACCENT["main"])
-            else:
-                chip.configure(fg_color="#1a1a1a", hover_color="#2e2e2e",
-                               text_color="#9a9a9a", border_color="#3a3a3a")
+        """Paint every toggle chip (fix timings and AI options) on/off."""
+        for chips, selected in ((self.fix_chips, self.fix_selected),
+                                (getattr(self, "ai_chips", {}), getattr(self, "ai_selected", {}))):
+            for label, chip in chips.items():
+                if selected[label]:
+                    chip.configure(fg_color=ACCENT["main"], hover_color=ACCENT["hover"],
+                                   text_color="white", border_color=ACCENT["main"])
+                else:
+                    chip.configure(fg_color=C["field"], hover_color=C["surface2"],
+                                   text_color=C["muted"], border_color=C["border"])
 
     def _apply_profile(self, name: str) -> None:
         """One click fills WPM + typos + fix timing + pause-proneness."""
@@ -1450,7 +1857,8 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             focus_guard=bool(self.focus_guard_var.get()),
             breaks=bool(self.breaks_var.get()),
             rethinks=bool(self.rethink_var.get()),
-            show_waits=self._waits_shown,
+            tab=self.tab_seg.get(), strength=self.strength_seg.get(),
+            ai_options=[label for label, on in self.ai_selected.items() if on],
         )
         return data
 
@@ -1478,8 +1886,14 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
                          ("focus_guard", self.focus_guard_var)):
             if isinstance(data.get(key), bool):
                 var.set(data[key])
-        if isinstance(data.get("show_waits"), bool):
-            self._show_waits(data["show_waits"])
+        if isinstance(data.get("ai_options"), list):
+            for label in self.ai_selected:
+                self.ai_selected[label] = label in data["ai_options"]
+            self._refresh_fix_chips()
+        if data.get("strength") in STRENGTHS:
+            self.strength_seg.set(data["strength"])
+        if data.get("tab") in TABS:
+            self._show_tab(data["tab"])
         if not HAS_FOCUS_GUARD:
             self.focus_guard_var.set(False)
         self._apply_topmost()
@@ -1590,7 +2004,11 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             c.pause_began = None
         c.is_typing = True
         self._toggle_ui_state(False)
-        self.progress.set(start_index / len(text))
+        self._shown_progress = start_index / len(text)
+        self.progress.set(self._shown_progress)
+        for label in self.stat_labels.values():
+            label.configure(text="—")
+        self._idle_dot = C["faint"]
         self._clear_paint()
 
         c.typing_thread = threading.Thread(
@@ -1660,7 +2078,9 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         except tk.TclError:
             pass
         stats = stats or {}
+        self._idle_dot = ACCENT["hover"] if reason == "done" else C["faint"]
         if reason == "done":
+            self._shown_progress = 1.0
             self.progress.set(1.0)
             if "wpm" in stats:
                 extras = ""
@@ -1863,6 +2283,7 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         failsafe = getattr(pyautogui, "FailSafeException", ())
         result = {"typos": 0, "dropped_fix": False, "rethinks": 0, "breaks": 0,
                   "unfixed": None}
+        c.result = result
         try:
             self._type_loop(result)
         except failsafe:
@@ -2199,8 +2620,13 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
         self.finish_entry.configure(state=io_state)
         self.breaks_switch.configure(state=io_state)
         self.rethink_switch.configure(state=io_state)
-        self.from_cursor_button.configure(
-            state="normal" if enabled and not paused else "disabled")
+        idle = "normal" if enabled and not paused else "disabled"
+        self.from_cursor_button.configure(state=idle)
+        self.touch_button.configure(state=idle)
+        for chip in self.ai_chips.values():
+            chip.configure(state=idle)
+        self.strength_seg.configure(state=idle)
+        self.undo_button.configure(state=idle if self._undo_stack else "disabled")
         if paused:
             self.start_button.configure(state="disabled")
             self.pause_button.configure(state="normal")
@@ -2226,23 +2652,26 @@ class KeymeleonApp(ctk.CTk if ctk is not None else tk.Tk):
             note, pace = c.note, c.pace_note
             finish = c.settings.finish_secs if c.settings else 0.0
         if total > 0:
-            self.progress.set(idx / total)
+            # Ease the bar toward the real position instead of jumping.
+            self._shown_progress += (idx / total - self._shown_progress) * 0.35
+            self.progress.set(self._shown_progress)
         self._paint_progress(follow=not paused)
+        self.stat_labels["typos"].configure(text=str(c.result.get("typos", 0)))
         if not paused and not c.stop_event.is_set():
             if note:
                 self.status_label.configure(text=note)
             elif idx < total:
                 active = c.active_seconds()
-                extra = ""
+                tail = f" · {pace}" if pace else ""
                 if active >= 3 and typed > 0:
                     rate = (typed / 5.0) / (active / 60.0)
                     eta_s = (int(max(0.0, finish - active)) if finish
                              else int((total - idx) / 5.0 / rate * 60.0))
-                    extra = f" · {rate:.0f} WPM · ~{eta_s // 60}:{eta_s % 60:02d} left"
-                    if pace:
-                        extra += f" · {pace}"
+                    self.stat_labels["wpm"].configure(text=f"{rate:.0f}")
+                    self.stat_labels["left"].configure(
+                        text=f"{eta_s // 60}:{eta_s % 60:02d}")
                 self.status_label.configure(
-                    text=f"Typing… {idx}/{total} ({idx / total:.0%}){extra}")
+                    text=f"Typing… {idx} / {total}  ({idx / total:.0%}){tail}")
         self._poll_after_id = self.after(100, self._poll_progress)
 
     def _on_close(self) -> None:

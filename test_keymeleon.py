@@ -78,6 +78,33 @@ def test_wpm_to_delays() -> None:
     assert abs((lo + hi) / 2 - (0.1 - 0.0024 - 0.02) / 1.35) < 1e-9
 
 
+def test_slips() -> None:
+    text = ("I definitely believe it's interesting, and you're right that they're "
+            "better than before. We could have done more because the argument was weird.")
+    rng = random.Random(3)
+    assert k.add_slips(text, False, False, 1.0, rng) == text
+    spelled = k.add_slips(text, True, False, 1.0, random.Random(3))
+    assert spelled != text and len(spelled.split()) == len(text.split())
+    gram = k.add_slips(text, False, True, 1.0, random.Random(3))
+    assert gram != text
+    assert k.add_slips("The END.", True, False, 1.0, random.Random(1)) in ("Teh END.", "The END.")
+    assert k._match_case("Their", "there") == "There"
+
+
+def test_changed_spans() -> None:
+    old, new = "one two three four", "one 2 three four five"
+    assert [new[a:b] for a, b in k.changed_spans(old, new)] == ["2", "five"]
+    assert k.changed_spans("same", "same") == []
+
+
+def test_accept_rewrite() -> None:
+    para = "We should usually address the argument immediately today."
+    assert k.accept_rewrite(para, "We should typically address the dispute right away today.")
+    assert not k.accept_rewrite(para, "")
+    assert not k.accept_rewrite(para, "Here are a few options for rewording your text, "
+                                      "keeping the tone in mind: Option 1 ... Option 2 ...")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
